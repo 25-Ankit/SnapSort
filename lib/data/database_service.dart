@@ -280,6 +280,19 @@ class DatabaseService {
     return maps.map((m) => m['asset_id'] as String).toSet();
   }
 
+  /// Rows that still carry the exact v2 -> v3 migration defaults. Used by the
+  /// indexing service to backfill source app, dimensions, and smart category.
+  Future<List<ScreenshotItem>> getScreenshotsWithDefaultMetadata() async {
+    final db = await database;
+    final maps = await db.query(
+      'screenshots',
+      where: 'source_app = ? AND device_type = ? AND smart_category = ?',
+      whereArgs: ['Other', 'Mobile', 'General'],
+      orderBy: 'created_at DESC',
+    );
+    return maps.map(ScreenshotItem.fromMap).toList();
+  }
+
   /// Search screenshots using FTS4 with prefix matching.
   Future<List<ScreenshotItem>> searchScreenshots(String query) async {
     return searchScreenshotsWithFilter(query, AppConstants.filterAll);
@@ -338,7 +351,8 @@ class DatabaseService {
   /// Get count of stored screenshots.
   Future<int> getCount() async {
     final db = await database;
-    final result = await db.rawQuery('SELECT COUNT(*) as count FROM screenshots');
+    final result =
+        await db.rawQuery('SELECT COUNT(*) as count FROM screenshots');
     return Sqflite.firstIntValue(result) ?? 0;
   }
 }

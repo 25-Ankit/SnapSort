@@ -1,8 +1,14 @@
 // Diffs platform storage vs DB, processes queue newest-first, reports progress.
+//
+// Every new row is classified by the deterministic RuleEngine, and rows that
+// still hold v2 migration defaults are backfilled on each indexing pass.
 
 import 'package:snap_index/data/database_service.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
-import 'package:snap_index/services/ocr_service.dart';
+import 'package:snap_index/services/categorization/rule_engine.dart';
+import 'package:snap_index/services/ocr/ocr_engine.dart';
+import 'package:snap_index/services/ocr/ocr_factory.dart';
+import 'package:snap_index/services/ocr/url_extractor.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 
 typedef IndexingProgressCallback = void Function(
@@ -12,11 +18,12 @@ typedef IndexingProgressCallback = void Function(
 );
 
 class IndexingService {
-  IndexingService(this._storage);
+  IndexingService(this._storage, {OcrEngine? ocr})
+      : _ocr = ocr ?? createOcrEngine();
 
   final ScreenshotStorage _storage;
   final DatabaseService _db = DatabaseService.instance;
-  final OcrService _ocr = OcrService();
+  final OcrEngine _ocr;
 
   IndexingProgressCallback? _progressCallback;
 
@@ -36,6 +43,9 @@ class IndexingService {
       // 1. Get all screenshots from platform storage.
       final deviceScreenshots = await _storage.listScreenshots();
       final deviceIds = deviceScreenshots.map((s) => s.id).toSet();
+      final deviceById = <String, StorageScreenshot>{
+        for (final screenshot in deviceScreenshots) screenshot.id: screenshot,
+      };
 
       // 2. Get all asset IDs from local DB.
       final dbAssetIds = await _db.getAllAssetIds();
@@ -46,14 +56,19 @@ class IndexingService {
         await _db.deleteScreenshots(orphanedIds.toList());
       }
 
-      // 4. Find unindexed screenshots (on disk but not in DB).
+      // 4. Backfill rows left at v2 migration defaults before queueing new
+      //    screenshots. This classifies existing OCR text and dimensions
+      //    without needing to run OCR again.
+      await _backfillMetadata(deviceById);
+
+      // 5. Find unindexed screenshots (on disk but not in DB).
       final unindexedIds = deviceIds.difference(dbAssetIds);
       if (unindexedIds.isEmpty) {
         _reportProgress(0, 0, false);
         return;
       }
 
-      // 5. Newest first, preserving the storage adapter's ordering.
+      // 6. Newest first, preserving the storage adapter's ordering.
       final unindexed = deviceScreenshots
           .where((s) => unindexedIds.contains(s.id))
           .toList()
@@ -64,7 +79,7 @@ class IndexingService {
 
       _reportProgress(processed, total, true);
 
-      // 6. Process in batches, newest first.
+      // 7. Process in batches, newest first.
       for (int i = 0; i < unindexed.length; i += 10) {
         final batch = unindexed.skip(i).take(10).toList();
         final itemsToInsert = <ScreenshotItem>[];
@@ -94,18 +109,78 @@ class IndexingService {
     }
   }
 
-  /// Extracts OCR text (when supported) and builds a v3 database row.
+  /// Re-classifies v2-migrated rows that still carry the default metadata
+  /// (`Other` / `Mobile` / `General`). Existing OCR text is reused; dimensions
+  /// and file paths are filled from the current storage listing when available.
+  Future<void> _backfillMetadata(
+    Map<String, StorageScreenshot> deviceById,
+  ) async {
+    final pending = await _db.getScreenshotsWithDefaultMetadata();
+    if (pending.isEmpty) return;
+
+    final updates = <ScreenshotItem>[];
+    for (final item in pending) {
+      final device = deviceById[item.assetId];
+
+      var path =
+          item.filePath.isNotEmpty ? item.filePath : (device?.filePath ?? '');
+      if (path.isEmpty) {
+        try {
+          path = await _storage.getFilePath(item.assetId) ?? '';
+        } catch (_) {
+          path = '';
+        }
+      }
+
+      final width = item.width > 0 ? item.width : (device?.width ?? 0);
+      final height = item.height > 0 ? item.height : (device?.height ?? 0);
+
+      final sourceApp = RuleEngine.sourceAppFromPath(
+        path.isNotEmpty ? path : item.assetId,
+      );
+      final deviceType = RuleEngine.deviceTypeFromDimensions(width, height);
+      final smartCategory =
+          RuleEngine.smartCategoryFromText(item.extractedText);
+
+      final unchanged = sourceApp == item.sourceApp &&
+          deviceType == item.deviceType &&
+          smartCategory == item.smartCategory &&
+          width == item.width &&
+          height == item.height &&
+          path == item.filePath;
+      if (unchanged) continue;
+
+      updates.add(
+        item.copyWith(
+          filePath: path,
+          width: width,
+          height: height,
+          sourceApp: sourceApp,
+          deviceType: deviceType,
+          smartCategory: smartCategory,
+        ),
+      );
+    }
+
+    if (updates.isNotEmpty) {
+      await _db.upsertScreenshots(updates);
+    }
+  }
+
+  /// Extracts OCR text (when supported), detects URLs, and builds a v3 row
+  /// classified by the deterministic RuleEngine.
   Future<ScreenshotItem> _indexOne(StorageScreenshot screenshot) async {
     var text = '';
     var urls = <String>[];
+    var path = screenshot.filePath;
 
     try {
-      final path = screenshot.filePath.isNotEmpty
-          ? screenshot.filePath
-          : await _storage.getFilePath(screenshot.id);
-      if (path != null && path.isNotEmpty) {
+      if (path.isEmpty) {
+        path = await _storage.getFilePath(screenshot.id) ?? '';
+      }
+      if (path.isNotEmpty) {
         text = await _ocr.extractTextFromPath(path);
-        urls = _ocr.extractUrls(text);
+        urls = UrlExtractor.extract(text);
       }
     } catch (_) {
       // Still mark the screenshot as indexed with empty text so a single
@@ -120,6 +195,14 @@ class IndexingService {
       createdAt: screenshot.createdAt.millisecondsSinceEpoch,
       width: screenshot.width,
       height: screenshot.height,
+      sourceApp: RuleEngine.sourceAppFromPath(
+        path.isNotEmpty ? path : screenshot.id,
+      ),
+      deviceType: RuleEngine.deviceTypeFromDimensions(
+        screenshot.width,
+        screenshot.height,
+      ),
+      smartCategory: RuleEngine.smartCategoryFromText(text),
       extractedText: text,
       detectedUrls: urls,
     );
@@ -127,6 +210,6 @@ class IndexingService {
 
   /// Dispose resources.
   Future<void> dispose() async {
-    await _ocr.close();
+    await _ocr.dispose();
   }
 }

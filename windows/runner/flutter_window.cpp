@@ -25,6 +25,12 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+
+  // Register the in-runner WinRT OCR bridge. It uses Windows.Media.Ocr, which
+  // ships with the OS, so no additional DLLs are bundled.
+  winrt_ocr_plugin_ = std::make_unique<WinrtOcrPlugin>(
+      flutter_controller_->engine()->messenger());
+
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -40,6 +46,8 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  // Clear the method channel handler before the engine is released.
+  winrt_ocr_plugin_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
