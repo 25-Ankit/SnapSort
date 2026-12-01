@@ -1,0 +1,432 @@
+// Full-screen viewer: pinch-to-zoom, action bar, expandable OCR text sheet.
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:provider/provider.dart';
+import 'package:snap_index/data/models/screenshot_item.dart';
+import 'package:snap_index/state/screenshot_provider.dart';
+
+class ViewerScreen extends StatefulWidget {
+  final int initialIndex;
+  final List<ScreenshotItem> items;
+
+  const ViewerScreen({
+    super.key,
+    required this.initialIndex,
+    required this.items,
+  });
+
+  @override
+  State<ViewerScreen> createState() => _ViewerScreenState();
+}
+
+class _ViewerScreenState extends State<ViewerScreen> {
+  late PageController _pageController;
+  late int _currentIndex;
+  ScreenshotItem get _currentItem => widget.items[_currentIndex];
+  bool _showOcrSheet = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _currentIndex = widget.initialIndex;
+    _pageController = PageController(initialPage: widget.initialIndex);
+  }
+
+  @override
+  void dispose() {
+    _pageController.dispose();
+    super.dispose();
+  }
+
+  void _onPageChanged(int index) {
+    setState(() {
+      _currentIndex = index;
+      _showOcrSheet = false;
+    });
+  }
+
+  Future<void> _copyText() async {
+    await Clipboard.setData(ClipboardData(text: _currentItem.extractedText));
+    _showMessage('Text copied to clipboard');
+  }
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
+
+  Future<void> _openLink() async {
+    if (_currentItem.detectedUrls.isEmpty) return;
+    // If multiple URLs, show bottom sheet to pick
+    if (_currentItem.detectedUrls.length == 1) {
+      await _launchUrl(_currentItem.detectedUrls.first);
+    } else {
+      _showUrlPicker();
+    }
+  }
+
+  Future<void> _launchUrl(String url) async {
+    final uri = Uri.parse(url);
+    if (await canLaunchUrl(uri)) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    }
+  }
+
+  void _showUrlPicker() {
+    showModalBottomSheet(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: _currentItem.detectedUrls.map((url) {
+            return ListTile(
+              leading: const Icon(Icons.link),
+              title: Text(url),
+              onTap: () {
+                Navigator.pop(context);
+                _launchUrl(url);
+              },
+            );
+          }).toList(),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _shareScreenshot() async {
+    final storage = context.read<ScreenshotProvider>().storage;
+    final path = _currentItem.filePath.isNotEmpty
+        ? _currentItem.filePath
+        : await storage.getFilePath(_currentItem.assetId);
+    if (path == null || path.isEmpty) {
+      _showMessage('Screenshot file is unavailable.');
+      return;
+    }
+
+    try {
+      await Share.shareXFiles(
+        [XFile(path)],
+        text: _currentItem.extractedText,
+      );
+    } catch (_) {
+      _showMessage('Sharing is not available on this platform.');
+    }
+  }
+
+  Future<void> _deleteScreenshot() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete Screenshot?'),
+        content: const Text('This will permanently delete the screenshot from your device.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+            ),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+
+    final provider = context.read<ScreenshotProvider>();
+    final deleted = await provider.deleteScreenshot(_currentItem.assetId);
+    if (!mounted) return;
+    if (deleted) {
+      Navigator.pop(context);
+    } else {
+      _showMessage(provider.errorMessage ?? 'Failed to delete screenshot.');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final item = _currentItem;
+
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Stack(
+        children: [
+          // Full-screen image with pinch-to-zoom
+          PageView.builder(
+            controller: _pageController,
+            onPageChanged: _onPageChanged,
+            itemCount: widget.items.length,
+            itemBuilder: (context, index) {
+              final currentItem = widget.items[index];
+              return _buildImageViewer(currentItem);
+            },
+          ),
+
+          // Top app bar
+          SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.all(8),
+              child: Row(
+                children: [
+                  IconButton(
+                    onPressed: () => Navigator.pop(context),
+                    icon: const Icon(Icons.close, color: Colors.white),
+                    style: IconButton.styleFrom(
+                      backgroundColor: Colors.black.withOpacity(0.5),
+                    ),
+                  ),
+                  const Spacer(),
+                  Text(
+                    '${_currentIndex + 1} / ${widget.items.length}',
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                  const Spacer(),
+                  const SizedBox(width: 48), // balance
+                ],
+              ),
+            ),
+          ),
+
+          // Bottom action bar
+          SafeArea(
+            child: Align(
+              alignment: Alignment.bottomCenter,
+              child: Container(
+                margin: const EdgeInsets.all(16),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: Colors.black.withOpacity(0.7),
+                  borderRadius: BorderRadius.circular(28),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _ActionButton(
+                      icon: Icons.content_copy,
+                      label: 'Copy Text',
+                      onPressed: _copyText,
+                    ),
+                    if (item.detectedUrls.isNotEmpty)
+                      _ActionButton(
+                        icon: Icons.open_in_new,
+                        label: 'Open Link',
+                        onPressed: _openLink,
+                      ),
+                    _ActionButton(
+                      icon: Icons.share,
+                      label: 'Share',
+                      onPressed: _shareScreenshot,
+                    ),
+                    _ActionButton(
+                      icon: Icons.delete,
+                      label: 'Delete',
+                      onPressed: _deleteScreenshot,
+                      isDestructive: true,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+
+          // Expandable OCR text sheet
+          if (_showOcrSheet)
+            _buildOcrSheet(),
+        ],
+      ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: () => setState(() => _showOcrSheet = !_showOcrSheet),
+        backgroundColor: Colors.black.withOpacity(0.7),
+        child: Icon(
+          _showOcrSheet ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_up,
+          color: Colors.white,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildImageViewer(ScreenshotItem item) {
+    return InteractiveViewer(
+      minScale: 1,
+      maxScale: 5,
+      child: Center(
+        child: _StoredImage(
+          assetId: item.assetId,
+          fit: BoxFit.contain,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildOcrSheet() {
+    return DraggableScrollableSheet(
+      initialChildSize: 0.4,
+      minChildSize: 0.2,
+      maxChildSize: 0.9,
+      builder: (context, scrollController) {
+        return Container(
+          decoration: BoxDecoration(
+            color: Theme.of(context).colorScheme.surface,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+          ),
+          child: Column(
+            children: [
+              Container(
+                margin: const EdgeInsets.only(top: 12),
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: Colors.grey,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.all(16),
+                child: Row(
+                  children: [
+                    Text(
+                      'Extracted Text',
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      onPressed: _copyText,
+                      icon: const Icon(Icons.copy),
+                      tooltip: 'Copy all text',
+                    ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: SingleChildScrollView(
+                  controller: scrollController,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: SelectableText(
+                    _currentItem.extractedText.isEmpty
+                        ? 'No text detected in this screenshot.'
+                        : _currentItem.extractedText,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          height: 1.5,
+                        ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _ActionButton extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final VoidCallback onPressed;
+  final bool isDestructive;
+
+  const _ActionButton({
+    required this.icon,
+    required this.label,
+    required this.onPressed,
+    this.isDestructive = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return TextButton.icon(
+      onPressed: onPressed,
+      icon: Icon(icon, color: isDestructive ? Colors.red : Colors.white, size: 20),
+      label: Text(
+        label,
+        style: TextStyle(
+          color: isDestructive ? Colors.red : Colors.white,
+          fontWeight: FontWeight.w500,
+        ),
+      ),
+      style: TextButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      ),
+    );
+  }
+}
+
+/// Loads full-resolution bytes once per asset and keeps the future stable
+/// across rebuilds/page scrolls.
+class _StoredImage extends StatefulWidget {
+  final String assetId;
+  final BoxFit fit;
+
+  const _StoredImage({
+    required this.assetId,
+    required this.fit,
+  });
+
+  @override
+  State<_StoredImage> createState() => _StoredImageState();
+}
+
+class _StoredImageState extends State<_StoredImage> {
+  late Future<Uint8List?> _future;
+
+  @override
+  void initState() {
+    super.initState();
+    _future = _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant _StoredImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.assetId != widget.assetId) {
+      _future = _load();
+    }
+  }
+
+  Future<Uint8List?> _load() {
+    return context.read<ScreenshotProvider>().storage.loadFileBytes(
+          widget.assetId,
+        );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<Uint8List?>(
+      future: _future,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return const CircularProgressIndicator(color: Colors.white);
+        }
+        final bytes = snapshot.data;
+        if (bytes == null || bytes.isEmpty) {
+          return const Icon(
+            Icons.broken_image_outlined,
+            color: Colors.white54,
+            size: 64,
+          );
+        }
+        return Image.memory(
+          bytes,
+          fit: widget.fit,
+          gaplessPlayback: true,
+          errorBuilder: (_, __, ___) => const Icon(
+            Icons.broken_image_outlined,
+            color: Colors.white54,
+            size: 64,
+          ),
+        );
+      },
+    );
+  }
+}
