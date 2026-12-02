@@ -12,12 +12,14 @@ class EmptyState extends StatelessWidget {
   final EmptyStateType type;
   final String? searchQuery;
   final VoidCallback? onRefresh;
+  final VoidCallback? onClearFilters;
 
   const EmptyState({
     super.key,
     required this.type,
     this.searchQuery,
     this.onRefresh,
+    this.onClearFilters,
   });
 
   @override
@@ -33,7 +35,8 @@ class EmptyState extends StatelessWidget {
       case EmptyStateType.noScreenshots:
         icon = Icons.photo_library_outlined;
         title = 'No Screenshots Found';
-        subtitle = 'Take a screenshot (or add images to your Screenshots folder) to get started. SnapSort will automatically index it.';
+        subtitle =
+            'Take a screenshot (or add images to your Screenshots folder) to get started. SnapSort will automatically index it.';
         break;
       case EmptyStateType.noScreenshotsAlbum:
         icon = Icons.folder_open_outlined;
@@ -77,9 +80,17 @@ class EmptyState extends StatelessWidget {
               ),
               textAlign: TextAlign.center,
             ),
-            if (onRefresh != null) ...[
+            if (onClearFilters != null) ...[
               const SizedBox(height: 24),
               FilledButton.icon(
+                onPressed: onClearFilters,
+                icon: const Icon(Icons.clear_all),
+                label: const Text('Clear Filters'),
+              ),
+            ],
+            if (onRefresh != null) ...[
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
                 onPressed: onRefresh,
                 icon: const Icon(Icons.refresh),
                 label: const Text('Refresh'),

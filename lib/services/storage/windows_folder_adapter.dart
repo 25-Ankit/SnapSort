@@ -140,6 +140,46 @@ class WindowsFolderAdapter implements ScreenshotStorage {
   }
 
   @override
+  Future<StorageScreenshot?> importImage(
+    Uint8List bytes, {
+    required String fileName,
+    String? title,
+  }) async {
+    try {
+      final directory = Directory(_screenshotsFolder);
+      if (!await directory.exists()) {
+        await directory.create(recursive: true);
+      }
+
+      final safeName = _sanitizeFileName(fileName);
+      var target = File(p.join(directory.path, safeName));
+      if (await target.exists()) {
+        final base = p.basenameWithoutExtension(safeName);
+        final extension = p.extension(safeName);
+        target = File(
+          p.join(
+            directory.path,
+            '${base}_${DateTime.now().millisecondsSinceEpoch}$extension',
+          ),
+        );
+      }
+      await target.writeAsBytes(bytes, flush: true);
+
+      final dimensions = await _readDimensions(target);
+      final stat = await target.stat();
+      return StorageScreenshot(
+        id: p.normalize(target.absolute.path),
+        filePath: p.normalize(target.absolute.path),
+        createdAt: stat.modified,
+        width: dimensions.$1,
+        height: dimensions.$2,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
   Future<bool> delete(String id) async {
     final file = File(id);
     if (!await file.exists()) return false;
@@ -210,6 +250,16 @@ class WindowsFolderAdapter implements ScreenshotStorage {
     _debounce = Timer(_watchDebounce, () {
       if (!_disposed) _changes.add(null);
     });
+  }
+
+  static String _sanitizeFileName(String fileName) {
+    final base = p.basename(fileName).replaceAll(RegExp(r'[<>:"/\\|?*]'), '_');
+    final trimmed = base.trim();
+    if (trimmed.isEmpty) {
+      return 'snapsort_${DateTime.now().millisecondsSinceEpoch}.png';
+    }
+    if (p.extension(trimmed).isEmpty) return '$trimmed.png';
+    return trimmed;
   }
 
   static bool _isImage(String path) =>

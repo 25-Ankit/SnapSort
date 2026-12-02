@@ -1,4 +1,5 @@
-// Full-screen viewer: pinch-to-zoom, action bar, expandable OCR text sheet.
+// Full-screen viewer: pinch-to-zoom, action bar, expandable OCR text sheet,
+// tags & notes editor, category/app badge.
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -7,6 +8,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:provider/provider.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
+import 'package:snap_index/ui/widgets/tag_note_editor.dart';
 
 class ViewerScreen extends StatefulWidget {
   final int initialIndex;
@@ -26,7 +28,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
   late PageController _pageController;
   late int _currentIndex;
   ScreenshotItem get _currentItem => widget.items[_currentIndex];
-  bool _showOcrSheet = false;
+  bool _showDetailsSheet = false;
 
   @override
   void initState() {
@@ -44,7 +46,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
   void _onPageChanged(int index) {
     setState(() {
       _currentIndex = index;
-      _showOcrSheet = false;
+      _showDetailsSheet = false;
     });
   }
 
@@ -62,7 +64,6 @@ class _ViewerScreenState extends State<ViewerScreen> {
 
   Future<void> _openLink() async {
     if (_currentItem.detectedUrls.isEmpty) return;
-    // If multiple URLs, show bottom sheet to pick
     if (_currentItem.detectedUrls.length == 1) {
       await _launchUrl(_currentItem.detectedUrls.first);
     } else {
@@ -171,7 +172,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
             },
           ),
 
-          // Top app bar
+          // Top app bar with category/app badge
           SafeArea(
             child: Padding(
               padding: const EdgeInsets.all(8),
@@ -183,6 +184,12 @@ class _ViewerScreenState extends State<ViewerScreen> {
                     style: IconButton.styleFrom(
                       backgroundColor: Colors.black.withOpacity(0.5),
                     ),
+                  ),
+                  const SizedBox(width: 8),
+                  // Category & source app badge
+                  CategoryAppBadge(
+                    smartCategory: item.smartCategory,
+                    sourceApp: item.sourceApp,
                   ),
                   const Spacer(),
                   Text(
@@ -238,16 +245,16 @@ class _ViewerScreenState extends State<ViewerScreen> {
             ),
           ),
 
-          // Expandable OCR text sheet
-          if (_showOcrSheet)
-            _buildOcrSheet(),
+          // Expandable details sheet (OCR text + Tags & Notes)
+          if (_showDetailsSheet)
+            _buildDetailsSheet(),
         ],
       ),
       floatingActionButton: FloatingActionButton(
-        onPressed: () => setState(() => _showOcrSheet = !_showOcrSheet),
+        onPressed: () => setState(() => _showDetailsSheet = !_showDetailsSheet),
         backgroundColor: Colors.black.withOpacity(0.7),
         child: Icon(
-          _showOcrSheet ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_up,
+          _showDetailsSheet ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_up,
           color: Colors.white,
         ),
       ),
@@ -267,11 +274,11 @@ class _ViewerScreenState extends State<ViewerScreen> {
     );
   }
 
-  Widget _buildOcrSheet() {
+  Widget _buildDetailsSheet() {
     return DraggableScrollableSheet(
-      initialChildSize: 0.4,
-      minChildSize: 0.2,
-      maxChildSize: 0.9,
+      initialChildSize: 0.5,
+      minChildSize: 0.3,
+      maxChildSize: 0.95,
       builder: (context, scrollController) {
         return Container(
           decoration: BoxDecoration(
@@ -280,6 +287,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
           ),
           child: Column(
             children: [
+              // Drag handle
               Container(
                 margin: const EdgeInsets.only(top: 12),
                 width: 40,
@@ -289,43 +297,147 @@ class _ViewerScreenState extends State<ViewerScreen> {
                   borderRadius: BorderRadius.circular(2),
                 ),
               ),
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Row(
-                  children: [
-                    Text(
-                      'Extracted Text',
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w600,
-                          ),
-                    ),
-                    const Spacer(),
-                    IconButton(
-                      onPressed: _copyText,
-                      icon: const Icon(Icons.copy),
-                      tooltip: 'Copy all text',
-                    ),
-                  ],
-                ),
-              ),
-              Expanded(
-                child: SingleChildScrollView(
-                  controller: scrollController,
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: SelectableText(
-                    _currentItem.extractedText.isEmpty
-                        ? 'No text detected in this screenshot.'
-                        : _currentItem.extractedText,
-                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          height: 1.5,
-                        ),
-                  ),
-                ),
+              // Tabs for OCR Text and Tags/Notes
+              _DetailsTabs(
+                currentItem: _currentItem,
+                onCopyText: _copyText,
+                scrollController: scrollController,
               ),
             ],
           ),
         );
       },
+    );
+  }
+}
+
+class _DetailsTabs extends StatefulWidget {
+  const _DetailsTabs({
+    required this.currentItem,
+    required this.onCopyText,
+    required this.scrollController,
+  });
+  final ScreenshotItem currentItem;
+  final VoidCallback onCopyText;
+  final ScrollController scrollController;
+
+  @override
+  State<_DetailsTabs> createState() => _DetailsTabsState();
+}
+
+class _DetailsTabsState extends State<_DetailsTabs> with SingleTickerProviderStateMixin {
+  late TabController _tabController;
+
+  @override
+  void initState() {
+    super.initState();
+    _tabController = TabController(length: 2, vsync: this);
+  }
+
+  @override
+  void dispose() {
+    _tabController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        // Tab bar
+        TabBar(
+          controller: _tabController,
+          tabs: const [
+            Tab(text: 'OCR Text'),
+            Tab(text: 'Tags & Note'),
+          ],
+          labelStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        // Tab views
+        Expanded(
+          child: TabBarView(
+            controller: _tabController,
+            children: [
+              _OcrTextTab(
+                currentItem: widget.currentItem,
+                onCopyText: widget.onCopyText,
+                scrollController: widget.scrollController,
+              ),
+              _TagsNoteTab(
+                currentItem: widget.currentItem,
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _OcrTextTab extends StatelessWidget {
+  const _OcrTextTab({
+    required this.currentItem,
+    required this.onCopyText,
+    required this.scrollController,
+  });
+  final ScreenshotItem currentItem;
+  final VoidCallback onCopyText;
+  final ScrollController scrollController;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(
+            children: [
+              Text(
+                'Extracted Text',
+                style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+              ),
+              const Spacer(),
+              IconButton(
+                onPressed: onCopyText,
+                icon: const Icon(Icons.copy),
+                tooltip: 'Copy all text',
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: SingleChildScrollView(
+            controller: scrollController,
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: SelectableText(
+              currentItem.extractedText.isEmpty
+                  ? 'No text detected in this screenshot.'
+                  : currentItem.extractedText,
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    height: 1.5,
+                  ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _TagsNoteTab extends StatelessWidget {
+  const _TagsNoteTab({required this.currentItem});
+  final ScreenshotItem currentItem;
+
+  @override
+  Widget build(BuildContext context) {
+    return SingleChildScrollView(
+      controller: ScrollController(),
+      padding: const EdgeInsets.all(16),
+      child: TagNoteEditor(item: currentItem),
     );
   }
 }

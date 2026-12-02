@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:snap_index/core/theme.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
+import 'package:snap_index/state/sync_provider.dart';
 import 'package:snap_index/ui/screens/home_screen.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -27,8 +28,15 @@ class SnapSortApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ChangeNotifierProvider(
-      create: (_) => ScreenshotProvider(),
+    return MultiProvider(
+      providers: [
+        ChangeNotifierProvider(create: (_) => ScreenshotProvider()),
+        ChangeNotifierProvider(
+          create: (context) => SyncProvider(
+            storage: context.read<ScreenshotProvider>().storage,
+          ),
+        ),
+      ],
       child: MaterialApp(
         title: 'SnapSort',
         debugShowCheckedModeBanner: false,

@@ -61,6 +61,14 @@ class _FakeStorage implements ScreenshotStorage {
   }
 
   @override
+  Future<StorageScreenshot?> importImage(
+    Uint8List bytes, {
+    required String fileName,
+    String? title,
+  }) async =>
+      null;
+
+  @override
   Future<bool> delete(String id) async => false;
 
   @override

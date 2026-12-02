@@ -1,11 +1,11 @@
-// ChangeNotifier holding grid items, search query, active filter, indexing progress.
+// ChangeNotifier holding grid items, search query, smart filter, indexing progress.
 
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:snap_index/core/constants.dart';
 import 'package:snap_index/data/database_service.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
+import 'package:snap_index/data/models/smart_filter.dart';
 import 'package:snap_index/services/indexing_service.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 import 'package:snap_index/services/storage/storage_factory.dart';
@@ -23,29 +23,40 @@ class ScreenshotProvider extends ChangeNotifier {
     });
   }
 
-  final DatabaseService _db = DatabaseService.instance;
+  DatabaseService _db = DatabaseService.instance;
   final ScreenshotStorage _storage;
   late final IndexingService _indexing;
   StreamSubscription<void>? _storageSubscription;
 
+  /// Inject a database service for testing (replaces the singleton).
+  void useDatabaseForTesting(DatabaseService db) {
+    _db = db;
+  }
+
   List<ScreenshotItem> _items = [];
-  String _searchQuery = '';
-  String _activeFilter = AppConstants.filterAll;
+  SmartFilter _smartFilter = const SmartFilter();
   int _indexingProcessed = 0;
   int _indexingTotal = 0;
   bool _isIndexing = false;
   bool _isInitialized = false;
   bool _indexingStarted = false;
+  bool _hasPermission = false;
   bool _disposed = false;
   String? _errorMessage;
 
+  // Live counts for sidebar badges
+  List<SourceAppCount> _sourceAppCounts = [];
+  Map<String, int> _smartCategoryCounts = {};
+  Map<String, int> _deviceTypeCounts = {};
+
   List<ScreenshotItem> get items => _items;
-  String get searchQuery => _searchQuery;
-  String get activeFilter => _activeFilter;
+  SmartFilter get smartFilter => _smartFilter;
+  String get searchQuery => _smartFilter.query;
   int get indexingProcessed => _indexingProcessed;
   int get indexingTotal => _indexingTotal;
   bool get isIndexing => _isIndexing;
   bool get isInitialized => _isInitialized;
+  bool get hasPermission => _hasPermission;
   String? get errorMessage => _errorMessage;
 
   /// Platform storage used by tiles/viewer for thumbnails, files, and deletes.
@@ -54,13 +65,41 @@ class ScreenshotProvider extends ChangeNotifier {
   /// Show indexing progress banner
   bool get showIndexingBanner => _isIndexing && _indexingTotal > 0;
 
+  /// Source apps with counts for the sidebar/drawer.
+  List<SourceAppCount> get sourceAppCounts => _sourceAppCounts;
+
+  /// Smart category counts for sidebar badges.
+  Map<String, int> get smartCategoryCounts => _smartCategoryCounts;
+
+  /// Device type counts for sidebar badges.
+  Map<String, int> get deviceTypeCounts => _deviceTypeCounts;
+
   /// Current storage permission without prompting.
-  Future<StoragePermissionStatus> checkPermission() =>
-      _storage.checkPermission();
+  Future<StoragePermissionStatus> checkPermission() async {
+    final status = await _storage.checkPermission();
+    _hasPermission = status.hasAccess;
+    if (!_disposed) notifyListeners();
+    return status;
+  }
 
   /// Request storage permission, prompting when the OS allows it.
-  Future<StoragePermissionStatus> requestPermission() =>
-      _storage.requestPermission();
+  ///
+  /// When access is granted the provider switches to the gallery immediately:
+  /// the permission flag is published first, then the local screenshot list is
+  /// loaded and indexing is kicked off without waiting for an app restart.
+  Future<StoragePermissionStatus> requestPermission() async {
+    final status = await _storage.requestPermission();
+    _hasPermission = status.hasAccess;
+    if (!_disposed) notifyListeners();
+
+    if (_hasPermission) {
+      await _loadItems();
+      await _loadSidebarCounts();
+      if (!_disposed) notifyListeners();
+      unawaited(startInitialIndexing());
+    }
+    return status;
+  }
 
   /// Open the OS settings page for manual permission grant.
   Future<bool> openSettings() => _storage.openSettings();
@@ -88,6 +127,7 @@ class ScreenshotProvider extends ChangeNotifier {
       _indexing.setProgressCallback(_onIndexingProgress);
       await _db.init();
       await _loadItems();
+      await _loadSidebarCounts();
       _isInitialized = true;
       _errorMessage = null;
     } catch (e) {
@@ -96,19 +136,23 @@ class ScreenshotProvider extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  /// Load items based on current filter (no search query)
+  /// Load items based on current smart filter
   Future<void> _loadItems() async {
-    switch (_activeFilter) {
-      case AppConstants.filterHasLinks:
-        _items = await _db.getScreenshotsByHasLinks(true);
-        break;
-      case AppConstants.filterRecent:
-        _items = await _db.getRecentScreenshots();
-        break;
-      default:
-        _items = await _db.getAllScreenshots();
-        break;
-    }
+    _items = await _db.searchScreenshotsWithSmartFilter(
+      _smartFilter.query,
+      _smartFilter.smartCategory.dbValue,
+      _smartFilter.deviceType.dbValue,
+      _smartFilter.sourceApp.value,
+      _smartFilter.hasLinks,
+      recentOnly: _smartFilter.recentOnly,
+    );
+  }
+
+  /// Load live counts for sidebar badges
+  Future<void> _loadSidebarCounts() async {
+    _sourceAppCounts = await _db.getSourceAppCounts();
+    _smartCategoryCounts = await _db.getSmartCategoryCounts();
+    _deviceTypeCounts = await _db.getDeviceTypeCounts();
   }
 
   /// Run indexing pipeline
@@ -116,6 +160,7 @@ class ScreenshotProvider extends ChangeNotifier {
     try {
       await _indexing.runIndexing();
       await _loadItems();
+      await _loadSidebarCounts();
       _errorMessage = null;
     } catch (e) {
       _errorMessage = 'Indexing failed: ${_describe(e)}';
@@ -138,40 +183,101 @@ class ScreenshotProvider extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  /// Update search query with debounce
+  /// Update search query with debounce (called from HomeScreen debounced timer)
   void setSearchQuery(String query) {
-    _searchQuery = query;
+    _smartFilter = _smartFilter.copyWith(query: query);
     _performSearch();
   }
 
-  /// Set active filter chip
-  Future<void> setFilter(String filter) async {
-    _activeFilter = filter;
-    try {
-      if (_searchQuery.isEmpty) {
-        await _loadItems();
-      } else {
-        await _performSearch();
-      }
-      _errorMessage = null;
-    } catch (e) {
-      _errorMessage = 'Could not apply filter: ${_describe(e)}';
-    }
-    if (!_disposed) notifyListeners();
+  /// Update smart category filter
+  Future<void> setSmartCategory(SmartCategory category) async {
+    _smartFilter = _smartFilter.copyWith(smartCategory: category);
+    await _performSearch();
   }
 
-  /// Perform search with current filter
+  /// Update device type filter
+  Future<void> setDeviceType(DeviceType deviceType) async {
+    _smartFilter = _smartFilter.copyWith(deviceType: deviceType);
+    await _performSearch();
+  }
+
+  /// Update source app filter
+  Future<void> setSourceApp(SourceAppFilter sourceApp) async {
+    _smartFilter = _smartFilter.copyWith(sourceApp: sourceApp);
+    await _performSearch();
+  }
+
+  /// Toggle hasLinks filter
+  Future<void> setHasLinks(bool hasLinks) async {
+    _smartFilter = _smartFilter.copyWith(hasLinks: hasLinks);
+    await _performSearch();
+  }
+
+  /// Toggle the last-7-days filter
+  Future<void> setRecentOnly(bool recentOnly) async {
+    _smartFilter = _smartFilter.copyWith(recentOnly: recentOnly);
+    await _performSearch();
+  }
+
+  /// Clear all filters except search query
+  Future<void> clearFilters() async {
+    _smartFilter = _smartFilter.copyWith(
+      smartCategory: SmartCategory.all,
+      deviceType: DeviceType.all,
+      sourceApp: SourceAppFilter.all,
+      hasLinks: false,
+      recentOnly: false,
+    );
+    await _performSearch();
+  }
+
+  /// Perform search with current smart filter
   Future<void> _performSearch() async {
     try {
-      _items = await _db.searchScreenshotsWithFilter(
-        _searchQuery,
-        _activeFilter,
+      _items = await _db.searchScreenshotsWithSmartFilter(
+        _smartFilter.query,
+        _smartFilter.smartCategory.dbValue,
+        _smartFilter.deviceType.dbValue,
+        _smartFilter.sourceApp.value,
+        _smartFilter.hasLinks,
+        recentOnly: _smartFilter.recentOnly,
       );
       _errorMessage = null;
     } catch (e) {
       _errorMessage = 'Search failed: ${_describe(e)}';
     }
     if (!_disposed) notifyListeners();
+  }
+
+  /// Update tags and note for a screenshot, persisting to SQLite and FTS4.
+  Future<void> updateTagsAndNote(
+    String assetId,
+    List<String> tags,
+    String note,
+  ) async {
+    try {
+      // Normalize tags: lowercase, trim, deduplicate
+      final normalizedTags = tags
+          .map((t) => t.trim().toLowerCase())
+          .where((t) => t.isNotEmpty)
+          .toSet()
+          .toList();
+      await _db.updateTagsAndNote(assetId, normalizedTags, note);
+
+      // Update local item immediately for instant UI feedback
+      final index = _items.indexWhere((item) => item.assetId == assetId);
+      if (index != -1) {
+        _items[index] = _items[index].copyWith(
+          tags: normalizedTags,
+          note: note,
+        );
+      }
+      _errorMessage = null;
+      if (!_disposed) notifyListeners();
+    } catch (e) {
+      _errorMessage = 'Could not update tags/note: ${_describe(e)}';
+      if (!_disposed) notifyListeners();
+    }
   }
 
   /// Delete a screenshot from platform storage and the local database.
@@ -186,6 +292,7 @@ class ScreenshotProvider extends ChangeNotifier {
       }
       await _db.deleteScreenshot(assetId);
       _items.removeWhere((item) => item.assetId == assetId);
+      await _loadSidebarCounts();
       _errorMessage = null;
       if (!_disposed) notifyListeners();
       return true;

@@ -30,6 +30,8 @@ class AndroidGalleryAdapter implements ScreenshotStorage {
 
   @override
   Future<StoragePermissionStatus> checkPermission() async {
+    // Use the same option for checking and requesting so Android reports the
+    // exact permission bucket (images, no media location) in both paths.
     final state = await PhotoManager.getPermissionState(
       requestOption: _requestOption,
     );
@@ -117,6 +119,33 @@ class AndroidGalleryAdapter implements ScreenshotStorage {
   }
 
   @override
+  Future<StorageScreenshot?> importImage(
+    Uint8List bytes, {
+    required String fileName,
+    String? title,
+  }) async {
+    try {
+      final asset = await PhotoManager.editor.saveImage(
+        bytes,
+        filename: fileName,
+        title: title,
+        relativePath: 'Pictures/Screenshots',
+      );
+      _assetCache[asset.id] = asset;
+      return StorageScreenshot(
+        id: asset.id,
+        filePath: '',
+        createdAt: asset.createDateTime,
+        width: asset.width,
+        height: asset.height,
+      );
+    } catch (_) {
+      // Scoped storage can reject writes when the gallery is unavailable.
+      return null;
+    }
+  }
+
+  @override
   Future<bool> delete(String id) async {
     try {
       final deleted = await PhotoManager.editor.deleteWithIds([id]);
@@ -185,17 +214,24 @@ class AndroidGalleryAdapter implements ScreenshotStorage {
   }
 
   static StoragePermissionStatus _mapPermission(PermissionState state) {
+    // `hasAccess` covers both full and limited (selected media) access, which
+    // is the same predicate the provider uses before opening the gallery.
+    if (state.hasAccess) {
+      return state == PermissionState.limited
+          ? StoragePermissionStatus.limited
+          : StoragePermissionStatus.granted;
+    }
     switch (state) {
-      case PermissionState.authorized:
-        return StoragePermissionStatus.granted;
-      case PermissionState.limited:
-        return StoragePermissionStatus.limited;
       case PermissionState.denied:
         return StoragePermissionStatus.denied;
       case PermissionState.restricted:
         return StoragePermissionStatus.restricted;
       case PermissionState.notDetermined:
         return StoragePermissionStatus.notDetermined;
+      case PermissionState.authorized:
+      case PermissionState.limited:
+        // Already handled by the hasAccess check above.
+        return StoragePermissionStatus.granted;
     }
   }
 }

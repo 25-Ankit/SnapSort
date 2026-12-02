@@ -8,6 +8,13 @@ import 'package:sqflite/sqflite.dart';
 import 'package:snap_index/core/constants.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 
+/// Source app with its screenshot count (for sidebar badges).
+class SourceAppCount {
+  const SourceAppCount({required this.app, required this.count});
+  final String app;
+  final int count;
+}
+
 class DatabaseService {
   DatabaseService._();
   static final DatabaseService instance = DatabaseService._();
@@ -240,6 +247,19 @@ class DatabaseService {
     });
   }
 
+  /// Get a single screenshot row by asset id, or null when it is not indexed.
+  Future<ScreenshotItem?> getScreenshotById(String assetId) async {
+    final db = await database;
+    final maps = await db.query(
+      'screenshots',
+      where: 'asset_id = ?',
+      whereArgs: [assetId],
+      limit: 1,
+    );
+    if (maps.isEmpty) return null;
+    return ScreenshotItem.fromMap(maps.first);
+  }
+
   /// Get all screenshots ordered by created_at DESC.
   Future<List<ScreenshotItem>> getAllScreenshots() async {
     final db = await database;
@@ -354,5 +374,208 @@ class DatabaseService {
     final result =
         await db.rawQuery('SELECT COUNT(*) as count FROM screenshots');
     return Sqflite.firstIntValue(result) ?? 0;
+  }
+
+  /// Get distinct source apps with their screenshot counts (for sidebar badges).
+  Future<List<SourceAppCount>> getSourceAppCounts() async {
+    final db = await database;
+    final maps = await db.rawQuery('''
+      SELECT source_app as app, COUNT(*) as count
+      FROM screenshots
+      GROUP BY source_app
+      ORDER BY count DESC, source_app ASC
+    ''');
+    return maps
+        .map((m) => SourceAppCount(
+              app: m['app'] as String,
+              count: m['count'] as int,
+            ))
+        .toList();
+  }
+
+  /// Get screenshot counts per smart category.
+  Future<Map<String, int>> getSmartCategoryCounts() async {
+    final db = await database;
+    final maps = await db.rawQuery('''
+      SELECT smart_category as category, COUNT(*) as count
+      FROM screenshots
+      GROUP BY smart_category
+    ''');
+    return {for (var m in maps) m['category'] as String: m['count'] as int};
+  }
+
+  /// Get screenshot counts per device type.
+  Future<Map<String, int>> getDeviceTypeCounts() async {
+    final db = await database;
+    final maps = await db.rawQuery('''
+      SELECT device_type as type, COUNT(*) as count
+      FROM screenshots
+      GROUP BY device_type
+    ''');
+    return {for (var m in maps) m['type'] as String: m['count'] as int};
+  }
+
+  /// Get total count matching the current smart filter (for badge on "All" item).
+  Future<int> getFilteredCount({
+    String? smartCategory,
+    String? deviceType,
+    String? sourceApp,
+    bool hasLinks = false,
+    bool recentOnly = false,
+  }) async {
+    final db = await database;
+    final where = <String>[];
+    final args = <Object?>[];
+    if (smartCategory != null) {
+      where.add('smart_category = ?');
+      args.add(smartCategory);
+    }
+    if (deviceType != null) {
+      where.add('device_type = ?');
+      args.add(deviceType);
+    }
+    if (sourceApp != null) {
+      where.add('source_app = ?');
+      args.add(sourceApp);
+    }
+    if (hasLinks) {
+      where.add('has_links = 1');
+    }
+    if (recentOnly) {
+      where.add('created_at >= ?');
+      args.add(
+        DateTime.now().subtract(const Duration(days: 7)).millisecondsSinceEpoch,
+      );
+    }
+    final whereClause = where.isEmpty ? '' : 'WHERE ${where.join(' AND ')}';
+    final result = await db.rawQuery(
+      'SELECT COUNT(*) as count FROM screenshots $whereClause',
+      args,
+    );
+    return Sqflite.firstIntValue(result) ?? 0;
+  }
+
+  /// Update tags and note for a screenshot, refreshing FTS4 index.
+  Future<void> updateTagsAndNote(
+    String assetId,
+    List<String> tags,
+    String note,
+  ) async {
+    final db = await database;
+    final tagsJson =
+        '["${tags.map((t) => t.replaceAll('"', '\\"')).join('","')}"]';
+    // Use a transaction to update both tables atomically
+    await db.transaction((txn) async {
+      // Update main table
+      await txn.rawUpdate('''
+        UPDATE screenshots
+        SET tags = ?, note = ?
+        WHERE asset_id = ?
+      ''', [tagsJson, note, assetId]);
+      // Update FTS4: delete stale row, insert fresh
+      await txn.rawDelete(
+        'DELETE FROM screenshots_fts WHERE asset_id = ?',
+        [assetId],
+      );
+      // Get the updated row for FTS4
+      final maps = await txn.query(
+        'screenshots',
+        where: 'asset_id = ?',
+        whereArgs: [assetId],
+      );
+      if (maps.isNotEmpty) {
+        final item = maps.first;
+        await txn.insert('screenshots_fts', {
+          'asset_id': item['asset_id'],
+          'extracted_text': item['extracted_text'],
+          'tags': item['tags'],
+          'note': item['note'],
+        });
+      }
+    });
+  }
+
+  /// Search with full smart filter support (used by provider).
+  Future<List<ScreenshotItem>> searchScreenshotsWithSmartFilter(
+    String query,
+    String? smartCategory,
+    String? deviceType,
+    String? sourceApp,
+    bool hasLinks, {
+    bool recentOnly = false,
+  }) async {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) {
+      final where = <String>[];
+      final args = <Object?>[];
+      if (smartCategory != null) {
+        where.add('smart_category = ?');
+        args.add(smartCategory);
+      }
+      if (deviceType != null) {
+        where.add('device_type = ?');
+        args.add(deviceType);
+      }
+      if (sourceApp != null) {
+        where.add('source_app = ?');
+        args.add(sourceApp);
+      }
+      if (hasLinks) {
+        where.add('has_links = 1');
+      }
+      if (recentOnly) {
+        where.add('created_at >= ?');
+        args.add(
+          DateTime.now()
+              .subtract(const Duration(days: 7))
+              .millisecondsSinceEpoch,
+        );
+      }
+      final whereClause = where.isEmpty ? '' : 'WHERE ${where.join(' AND ')}';
+      final maps = await database.then((db) => db.rawQuery('''
+        SELECT * FROM screenshots
+        $whereClause
+        ORDER BY created_at DESC
+      ''', args));
+      return maps.map(ScreenshotItem.fromMap).toList();
+    }
+
+    final ftsQuery = buildFtsMatchQuery(trimmed);
+    if (ftsQuery.isEmpty) return [];
+
+    final db = await database;
+    final where = ['screenshots_fts MATCH ?'];
+    final args = <Object?>[ftsQuery];
+    if (smartCategory != null) {
+      where.add('s.smart_category = ?');
+      args.add(smartCategory);
+    }
+    if (deviceType != null) {
+      where.add('s.device_type = ?');
+      args.add(deviceType);
+    }
+    if (sourceApp != null) {
+      where.add('s.source_app = ?');
+      args.add(sourceApp);
+    }
+    if (hasLinks) {
+      where.add('s.has_links = 1');
+    }
+    if (recentOnly) {
+      where.add('s.created_at >= ?');
+      args.add(
+        DateTime.now().subtract(const Duration(days: 7)).millisecondsSinceEpoch,
+      );
+    }
+    final whereClause = where.join(' AND ');
+
+    final maps = await db.rawQuery('''
+      SELECT s.* FROM screenshots s
+      JOIN screenshots_fts f ON s.asset_id = f.asset_id
+      WHERE $whereClause
+      ORDER BY s.created_at DESC
+    ''', args);
+
+    return maps.map(ScreenshotItem.fromMap).toList();
   }
 }

@@ -65,6 +65,14 @@ abstract class ScreenshotStorage {
   /// Resolve a local file path when the platform exposes one.
   Future<String?> getFilePath(String id);
 
+  /// Import image bytes into the platform screenshot gallery/folder.
+  /// Used by LAN sync for "Save to This Device" and uploaded screenshots.
+  Future<StorageScreenshot?> importImage(
+    Uint8List bytes, {
+    required String fileName,
+    String? title,
+  });
+
   /// Delete a screenshot from platform storage. Returns true when deleted.
   Future<bool> delete(String id);
 

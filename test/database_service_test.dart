@@ -56,7 +56,8 @@ void main() {
     });
 
     test('removes colon and caret operators', () {
-      expect(DatabaseService.sanitizeFtsQuery('title:foo^bar'), 'title foo bar');
+      expect(
+          DatabaseService.sanitizeFtsQuery('title:foo^bar'), 'title foo bar');
     });
   });
 
@@ -348,6 +349,102 @@ void main() {
         AppConstants.filterHasLinks,
       );
       expect(withLinks.map((e) => e.assetId).toSet(), {'a1', 'a3'});
+    });
+
+    test('smart filter applies links and recency standalone and combined',
+        () async {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      ScreenshotItem item({
+        required String id,
+        required int createdAt,
+        required bool hasLinks,
+        String smartCategory = 'General',
+        String sourceApp = 'Chrome',
+      }) =>
+          ScreenshotItem(
+            assetId: id,
+            createdAt: createdAt,
+            sourceApp: sourceApp,
+            smartCategory: smartCategory,
+            extractedText: 'invoice paid',
+            detectedUrls: hasLinks ? const ['https://example.com'] : const [],
+            hasLinks: hasLinks,
+            indexedAt: now,
+          );
+
+      await service.upsertScreenshots([
+        item(
+          id: 'new-link-receipt',
+          createdAt: now,
+          hasLinks: true,
+          smartCategory: 'Receipts',
+        ),
+        item(
+          id: 'new-plain-receipt',
+          createdAt: now - const Duration(days: 1).inMilliseconds,
+          hasLinks: false,
+          smartCategory: 'Receipts',
+        ),
+        item(
+          id: 'old-link-receipt',
+          createdAt: now - const Duration(days: 30).inMilliseconds,
+          hasLinks: true,
+          smartCategory: 'Receipts',
+        ),
+        item(
+          id: 'new-link-general',
+          createdAt: now - const Duration(days: 2).inMilliseconds,
+          hasLinks: true,
+        ),
+        item(
+          id: 'new-link-other-app',
+          createdAt: now - const Duration(days: 3).inMilliseconds,
+          hasLinks: true,
+          smartCategory: 'Receipts',
+          sourceApp: 'WhatsApp',
+        ),
+      ]);
+
+      // Standalone links filter.
+      final links = await service.searchScreenshotsWithSmartFilter(
+        '',
+        null,
+        null,
+        null,
+        true,
+      );
+      expect(
+        links.map((e) => e.assetId).toSet(),
+        {
+          'new-link-receipt',
+          'old-link-receipt',
+          'new-link-general',
+          'new-link-other-app',
+        },
+      );
+
+      // Standalone recent filter (last 7 days) excludes the 30-day-old row.
+      final recent = await service.searchScreenshotsWithSmartFilter(
+        '',
+        null,
+        null,
+        null,
+        false,
+        recentOnly: true,
+      );
+      expect(recent.map((e) => e.assetId), isNot(contains('old-link-receipt')));
+      expect(recent.map((e) => e.assetId), contains('new-link-receipt'));
+
+      // FTS4 + smart folder + links + recency combined.
+      final combined = await service.searchScreenshotsWithSmartFilter(
+        'invoice',
+        'Receipts',
+        null,
+        'Chrome',
+        true,
+        recentOnly: true,
+      );
+      expect(combined.map((e) => e.assetId).toList(), ['new-link-receipt']);
     });
   });
 
