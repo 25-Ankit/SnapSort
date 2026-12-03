@@ -4,6 +4,7 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:snap_index/core/constants.dart';
@@ -172,6 +173,86 @@ class DatabaseService {
       _database = null;
       _opening = null;
     }
+  }
+
+  /// Copies the live SQLite database to a user-chosen path, or to the
+  /// platform Downloads folder when no path is supplied.
+  ///
+  /// A WAL checkpoint is attempted first so the main database file is
+  /// self-contained; `-wal` / `-shm` sidecars are copied as a fallback when
+  /// they still exist. Returns the written path, or null when no writable
+  /// location could be found.
+  Future<String?> exportBackup({String? destinationPath}) async {
+    try {
+      final db = await database;
+      try {
+        await db.rawQuery('PRAGMA wal_checkpoint(FULL)');
+      } catch (_) {
+        // Not every SQLite build exposes WAL; the main file is still valid.
+      }
+
+      final source = File(join(await getDatabasesPath(), AppConstants.dbName));
+      if (!await source.exists()) return null;
+
+      final fileName =
+          'snapsort-backup-${DateTime.now().millisecondsSinceEpoch}.db';
+      final targets = <File>[];
+      final chosen = destinationPath?.trim();
+      if (chosen != null && chosen.isNotEmpty) {
+        if (await FileSystemEntity.isDirectory(chosen)) {
+          targets.add(File(join(chosen, fileName)));
+        } else {
+          targets.add(File(chosen));
+        }
+      } else {
+        for (final directory in _backupDirectories()) {
+          targets.add(File(join(directory.path, fileName)));
+        }
+      }
+
+      for (final target in targets) {
+        try {
+          await target.parent.create(recursive: true);
+          await source.copy(target.path);
+          for (final suffix in const ['-wal', '-shm']) {
+            final sidecar = File('${source.path}$suffix');
+            if (await sidecar.exists()) {
+              await sidecar.copy('${target.path}$suffix');
+            }
+          }
+          return target.path;
+        } catch (_) {
+          // Try the next candidate (e.g. scoped storage blocked Downloads).
+        }
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static List<Directory> _backupDirectories() {
+    final directories = <Directory>[];
+    final seen = <String>{};
+
+    void add(String? path, {String? child}) {
+      if (path == null || path.trim().isEmpty) return;
+      final directory = Directory(
+        child == null ? path.trim() : join(path.trim(), child),
+      );
+      if (seen.add(directory.path)) directories.add(directory);
+    }
+
+    if (Platform.isWindows) {
+      add(Platform.environment['USERPROFILE'], child: 'Downloads');
+    }
+    if (Platform.isAndroid) {
+      add('/storage/emulated/0', child: 'Download');
+      add(Platform.environment['EXTERNAL_STORAGE'], child: 'Download');
+    }
+    add(Platform.environment['HOME'], child: 'Downloads');
+    add(Directory.systemTemp.path, child: 'SnapSort');
+    return directories;
   }
 
   /// Sanitize user input for an FTS4 MATCH query by stripping operators that

@@ -13,16 +13,20 @@ import 'package:snap_index/services/storage/screenshot_storage.dart';
 import 'package:snap_index/services/storage/storage_factory.dart';
 import 'package:snap_index/services/sync/local_sync_client.dart';
 import 'package:snap_index/services/sync/local_sync_server.dart';
+import 'package:snap_index/state/settings_provider.dart';
 
 class SyncProvider extends ChangeNotifier with WidgetsBindingObserver {
   SyncProvider({
     ScreenshotStorage? storage,
     DatabaseService? database,
+    SettingsProvider? settings,
   })  : _storage = storage ?? createScreenshotStorage(),
-        _db = database ?? DatabaseService.instance;
+        _db = database ?? DatabaseService.instance,
+        _settings = settings;
 
   final ScreenshotStorage _storage;
   final DatabaseService _db;
+  final SettingsProvider? _settings;
 
   LocalSyncServer? _server;
   LocalSyncClient? _client;
@@ -114,7 +118,11 @@ class SyncProvider extends ChangeNotifier with WidgetsBindingObserver {
 
     LocalSyncServer? server;
     try {
-      server = LocalSyncServer(storage: _storage, database: _db);
+      server = LocalSyncServer(
+        storage: _storage,
+        database: _db,
+        deviceName: _settings?.deviceNameFor(PlatformUtils.platformName),
+      );
       final session = await server.start();
       _server = server;
       _hostSession = session;

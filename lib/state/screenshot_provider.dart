@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart';
 import 'package:snap_index/data/database_service.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/smart_filter.dart';
@@ -12,19 +13,33 @@ import 'package:snap_index/services/indexing_service.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 import 'package:snap_index/services/storage/storage_factory.dart';
 import 'package:snap_index/services/storage/windows_folder_adapter.dart';
+import 'package:snap_index/state/settings_provider.dart';
+
+/// Snapshot of how many screenshots are indexed vs. still waiting for OCR.
+class IndexStats {
+  const IndexStats({required this.indexed, required this.pending});
+
+  final int indexed;
+  final int pending;
+
+  int get total => indexed + pending;
+}
 
 class ScreenshotProvider extends ChangeNotifier {
   ScreenshotProvider({
     ScreenshotStorage? storage,
     WatchedFoldersService? watchedFoldersService,
+    SettingsProvider? settings,
   })  : _storage = storage ?? createScreenshotStorage(),
         _watchedFoldersService =
-            watchedFoldersService ?? WatchedFoldersService() {
+            watchedFoldersService ?? WatchedFoldersService(),
+        _settings = settings {
     _indexing = IndexingService(_storage);
     // Windows folder watcher events (debounced by the adapter) trigger a
     // re-index so newly saved screenshots appear without a manual refresh.
+    // Respect the user's background OCR preference.
     _storageSubscription = _storage.changes.listen((_) {
-      if (_isInitialized && !_isIndexing) {
+      if (_isInitialized && !_isIndexing && _autoIndexEnabled) {
         runIndexing();
       }
     });
@@ -33,6 +48,7 @@ class ScreenshotProvider extends ChangeNotifier {
   DatabaseService _db = DatabaseService.instance;
   final ScreenshotStorage _storage;
   final WatchedFoldersService _watchedFoldersService;
+  final SettingsProvider? _settings;
   late final IndexingService _indexing;
   StreamSubscription<void>? _storageSubscription;
   List<String> _watchedFolders = const [];
@@ -76,6 +92,9 @@ class ScreenshotProvider extends ChangeNotifier {
 
   /// Show indexing progress banner
   bool get showIndexingBanner => _isIndexing && _indexingTotal > 0;
+
+  /// Background OCR for newly discovered screenshots (Settings toggle).
+  bool get _autoIndexEnabled => _settings?.autoIndexNewScreenshots ?? true;
 
   /// Source apps with counts for the sidebar/drawer.
   List<SourceAppCount> get sourceAppCounts => _sourceAppCounts;
@@ -184,9 +203,13 @@ class ScreenshotProvider extends ChangeNotifier {
   }
 
   /// Kick off indexing once on app launch (after permission is granted).
+  ///
+  /// When "Auto-Index New Screenshots" is disabled the automatic pass is
+  /// skipped; pull-to-refresh and the Settings re-index button still work.
   Future<void> startInitialIndexing() async {
     if (_indexingStarted) return;
     _indexingStarted = true;
+    if (!_autoIndexEnabled) return;
     await runIndexing();
   }
 
@@ -321,6 +344,62 @@ class ScreenshotProvider extends ChangeNotifier {
   /// Refresh all data (pull-to-refresh)
   Future<void> refresh() async {
     await runIndexing();
+  }
+
+  /// Counts indexed rows and screenshots still waiting for OCR.
+  Future<IndexStats> loadIndexStats() async {
+    final indexed = await _db.getCount();
+    var pending = 0;
+    try {
+      final device = await _storage.listScreenshots();
+      final indexedIds = await _db.getAllAssetIds();
+      pending = device.where((item) => !indexedIds.contains(item.id)).length;
+    } catch (_) {
+      // Storage can be unavailable while permission is being granted.
+    }
+    return IndexStats(indexed: indexed, pending: pending);
+  }
+
+  /// Re-runs RuleEngine classification across every stored screenshot.
+  ///
+  /// Returns the number of rows that changed. This is intentionally explicit
+  /// (Settings button) so legacy hex-hash source-app rows are repaired
+  /// immediately instead of waiting for the next full indexing pass.
+  Future<int> reindexSmartFolders() async {
+    _isIndexing = true;
+    _indexingProcessed = 0;
+    _indexingTotal = 0;
+    if (!_disposed) notifyListeners();
+    try {
+      final updated = await _indexing.reindexSmartFolders();
+      await _loadItems();
+      await _loadSidebarCounts();
+      _errorMessage = null;
+      return updated;
+    } catch (e) {
+      _errorMessage = 'Re-index failed: ${_describe(e)}';
+      return 0;
+    } finally {
+      _isIndexing = false;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  /// Clears decoded thumbnail caches (Windows adapter + Flutter image cache).
+  Future<void> clearThumbnailCache() async {
+    final storage = _storage;
+    if (storage is WindowsFolderAdapter) {
+      storage.clearThumbnailCache();
+    }
+    PaintingBinding.instance.imageCache
+      ..clear()
+      ..clearLiveImages();
+    if (!_disposed) notifyListeners();
+  }
+
+  /// Copies the SQLite database to [destinationPath] or Downloads.
+  Future<String?> exportDatabaseBackup({String? destinationPath}) {
+    return _db.exportBackup(destinationPath: destinationPath);
   }
 
   /// Loads the persisted extra-folder list and applies it to the adapter.

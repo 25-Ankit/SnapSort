@@ -3,6 +3,7 @@
 // Every new row is classified by the deterministic RuleEngine, and rows that
 // still hold v2 migration defaults are backfilled on each indexing pass.
 
+import 'package:flutter/foundation.dart';
 import 'package:snap_index/data/database_service.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/services/categorization/rule_engine.dart';
@@ -104,6 +105,64 @@ class IndexingService {
 
       _reportProgress(total, total, false);
     } catch (e) {
+      _reportProgress(0, 0, false);
+      rethrow;
+    }
+  }
+
+  /// Re-runs the deterministic RuleEngine across every stored screenshot.
+  ///
+  /// This is the explicit "Re-index / Backfill Smart Folders" action. Unlike
+  /// [_backfillMetadata] it does not restrict itself to v2 default rows, so it
+  /// also repairs legacy rows whose source app was an Android 15 hex hash or
+  /// another machine-generated identifier. OCR is not re-run; existing text,
+  /// dimensions, and file paths are reused.
+  ///
+  /// Returns the number of rows that actually changed.
+  Future<int> reindexSmartFolders() async {
+    _reportProgress(0, 0, true);
+    try {
+      final rows = await _db.getAllScreenshots();
+      if (rows.isEmpty) {
+        _reportProgress(0, 0, false);
+        return 0;
+      }
+
+      final updates = <ScreenshotItem>[];
+      for (final item in rows) {
+        final path = item.filePath.isNotEmpty ? item.filePath : item.assetId;
+        final sourceApp = RuleEngine.sourceAppFromPath(path);
+        final deviceType =
+            RuleEngine.deviceTypeFromDimensions(item.width, item.height);
+        final smartCategory =
+            RuleEngine.smartCategoryFromText(item.extractedText);
+        final urls = UrlExtractor.extract(item.extractedText);
+        final hasLinks = urls.isNotEmpty;
+
+        final unchanged = sourceApp == item.sourceApp &&
+            deviceType == item.deviceType &&
+            smartCategory == item.smartCategory &&
+            hasLinks == item.hasLinks &&
+            listEquals(urls, item.detectedUrls);
+        if (unchanged) continue;
+
+        updates.add(
+          item.copyWith(
+            sourceApp: sourceApp,
+            deviceType: deviceType,
+            smartCategory: smartCategory,
+            detectedUrls: urls,
+            hasLinks: hasLinks,
+          ),
+        );
+      }
+
+      if (updates.isNotEmpty) {
+        await _db.upsertScreenshots(updates);
+      }
+      _reportProgress(rows.length, rows.length, false);
+      return updates.length;
+    } catch (_) {
       _reportProgress(0, 0, false);
       rethrow;
     }

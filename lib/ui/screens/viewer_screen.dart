@@ -10,6 +10,7 @@ import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/services/desktop/clipboard_service.dart';
 import 'package:snap_index/services/desktop/drag_service.dart';
 import 'package:snap_index/services/ocr/url_extractor.dart';
+import 'package:snap_index/services/voice/voice_input_service.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
 import 'package:snap_index/ui/widgets/tag_note_editor.dart';
 
@@ -20,11 +21,15 @@ class ViewerScreen extends StatefulWidget {
   /// Injectable so widget tests never touch the native clipboard plugin.
   final ClipboardService? clipboardService;
 
+  /// Injectable so note dictation can be tested without the speech plugin.
+  final VoiceInputService? voiceInputService;
+
   const ViewerScreen({
     super.key,
     required this.initialIndex,
     required this.items,
     this.clipboardService,
+    this.voiceInputService,
   });
 
   @override
@@ -484,6 +489,7 @@ class _ViewerScreenState extends State<ViewerScreen>
                       currentItem: _currentItem,
                       onCopyText: _copyText,
                       scrollController: scrollController,
+                      voiceInputService: widget.voiceInputService,
                     ),
                   ),
                 ],
@@ -501,10 +507,12 @@ class _DetailsTabs extends StatefulWidget {
     required this.currentItem,
     required this.onCopyText,
     required this.scrollController,
+    this.voiceInputService,
   });
   final ScreenshotItem currentItem;
   final VoidCallback onCopyText;
   final ScrollController scrollController;
+  final VoiceInputService? voiceInputService;
 
   @override
   State<_DetailsTabs> createState() => _DetailsTabsState();
@@ -553,6 +561,7 @@ class _DetailsTabsState extends State<_DetailsTabs>
               ),
               _TagsNoteTab(
                 currentItem: widget.currentItem,
+                voiceInputService: widget.voiceInputService,
               ),
             ],
           ),
@@ -671,8 +680,9 @@ class _OcrTextTab extends StatelessWidget {
 }
 
 class _TagsNoteTab extends StatelessWidget {
-  const _TagsNoteTab({required this.currentItem});
+  const _TagsNoteTab({required this.currentItem, this.voiceInputService});
   final ScreenshotItem currentItem;
+  final VoiceInputService? voiceInputService;
 
   @override
   Widget build(BuildContext context) {
@@ -683,7 +693,10 @@ class _TagsNoteTab extends StatelessWidget {
         16,
         16 + MediaQuery.viewInsetsOf(context).bottom,
       ),
-      child: TagNoteEditor(item: currentItem),
+      child: TagNoteEditor(
+        item: currentItem,
+        voiceInputService: voiceInputService,
+      ),
     );
   }
 }

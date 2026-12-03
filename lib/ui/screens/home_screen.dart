@@ -10,7 +10,10 @@ import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/smart_filter.dart';
 import 'package:snap_index/services/desktop/clipboard_service.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
+import 'package:snap_index/services/voice/voice_input_service.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
+import 'package:snap_index/state/settings_provider.dart';
+import 'package:snap_index/ui/screens/settings_screen.dart';
 import 'package:snap_index/ui/screens/sync_screen.dart';
 import 'package:snap_index/ui/screens/viewer_screen.dart';
 import 'package:snap_index/ui/widgets/empty_state.dart';
@@ -19,10 +22,17 @@ import 'package:snap_index/ui/widgets/screenshot_tile.dart';
 import 'package:snap_index/ui/widgets/smart_sidebar.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key, this.clipboardService});
+  const HomeScreen({
+    super.key,
+    this.clipboardService,
+    this.voiceInputService,
+  });
 
   /// Injectable desktop image clipboard used by Ctrl+C and hover actions.
   final ClipboardService? clipboardService;
+
+  /// Injectable speech service. Falls back to the global Android service.
+  final VoiceInputService? voiceInputService;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -35,6 +45,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final _shortcutFocusNode = FocusNode(debugLabel: 'home-shortcuts');
   Timer? _debounceTimer;
   late final ClipboardService _clipboard;
+  late final VoiceInputService _voice;
+  bool _voiceListening = false;
 
   StoragePermissionStatus? _permissionState;
   bool _permissionLoading = true;
@@ -70,10 +82,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int get _wideColumns => _gridColumns.clamp(3, 6);
   int get _compactColumns => _gridColumns.clamp(2, 4);
 
+  SettingsProvider? get _settings {
+    try {
+      return context.read<SettingsProvider>();
+    } catch (_) {
+      return null;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     _clipboard = widget.clipboardService ?? DesktopClipboardService();
+    _voice = widget.voiceInputService ?? VoiceInputService.instance;
     // Rebuild the shortcut map when the search field gains/loses focus so
     // Delete/Arrow keys stay available to text editing while typing.
     _searchFocusNode.addListener(_onSearchFocusChanged);
@@ -90,7 +111,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     super.didChangeDependencies();
     if (!_columnsInitialized) {
       _columnsInitialized = true;
-      _gridColumns = MediaQuery.of(context).size.width >= 800 ? 3 : 2;
+      final wide = MediaQuery.of(context).size.width >= 800;
+      final preferred =
+          _settings?.defaultGridColumns ?? (wide ? 3 : 2);
+      _gridColumns = preferred.clamp(wide ? 3 : 2, wide ? 6 : 4).toInt();
     }
   }
 
@@ -103,6 +127,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       ..dispose();
     _shortcutFocusNode.dispose();
     _searchController.dispose();
+    unawaited(_voice.cancel());
     super.dispose();
   }
 
@@ -197,6 +222,57 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     context.read<ScreenshotProvider>().setSearchQuery('');
   }
 
+  /// Toggles on-device voice search and streams partial words into the field.
+  Future<void> _toggleVoiceSearch() async {
+    if (!_voice.isSupported) return;
+    if (_voiceListening || _voice.isListening) {
+      await _voice.stopListening();
+      if (mounted) setState(() => _voiceListening = false);
+      return;
+    }
+
+    final result = await _voice.startListening(
+      localeId: _settings?.voiceLocaleId,
+      mode: VoiceInputMode.search,
+      onResult: (text, isFinal) {
+        if (!mounted) return;
+        setState(() {
+          _searchController.text = text;
+          _searchController.selection =
+              TextSelection.collapsed(offset: text.length);
+          if (isFinal) _voiceListening = false;
+        });
+        // Live search as each partial transcript arrives.
+        _onSearchChanged(text);
+        if (isFinal) _searchFocusNode.requestFocus();
+      },
+      onError: (message) {
+        if (!mounted) return;
+        setState(() => _voiceListening = false);
+        _showMessage(message);
+      },
+      onDone: () {
+        if (mounted) setState(() => _voiceListening = false);
+      },
+    );
+
+    if (!mounted) return;
+    if (!result.started) {
+      setState(() => _voiceListening = false);
+      _showMessage(result.message ?? 'Voice input is unavailable.');
+      return;
+    }
+    setState(() => _voiceListening = true);
+    _searchFocusNode.requestFocus();
+  }
+
+  void _openSettings() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const SettingsScreen()),
+    );
+  }
+
   Future<void> _onRefresh() async {
     await context.read<ScreenshotProvider>().refresh();
   }
@@ -204,6 +280,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   /// Left-to-right swipe opens Smart Folders on compact screens. A 64px edge
   /// drag area keeps this from fighting Android's system back gesture.
   void _handleDrawerSwipe(DragEndDetails details) {
+    if (!(_settings?.swipeDrawerEnabled ?? true)) return;
     if (_isWide || _multiPointerGesture || _activePointers.length >= 2) return;
     final velocity = details.primaryVelocity ?? 0;
     if (velocity <= 300) return;
@@ -236,6 +313,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _handlePointerMove(PointerMoveEvent event) {
     if (!_activePointers.containsKey(event.pointer)) return;
     _activePointers[event.pointer] = event.position;
+    if (!(_settings?.pinchToZoomEnabled ?? true)) return;
     if (_activePointers.length != 2 ||
         _pinchStartDistance == null ||
         _steppedThisPinch) {
@@ -520,6 +598,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         tooltip: 'Sync Devices',
                         onPressed: _openSync,
                       ),
+                      IconButton(
+                        key: const Key('settings-button'),
+                        icon: const Icon(Icons.settings_outlined),
+                        tooltip: 'Settings',
+                        onPressed: _openSettings,
+                      ),
                     ],
                     bottom: PreferredSize(
                       preferredSize: const Size.fromHeight(120),
@@ -620,6 +704,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   tooltip: 'Sync Devices',
                   onPressed: _openSync,
                 ),
+                IconButton(
+                  key: const Key('settings-button'),
+                  icon: const Icon(Icons.settings_outlined),
+                  tooltip: 'Settings',
+                  onPressed: _openSettings,
+                ),
               ],
               bottom: PreferredSize(
                 preferredSize: const Size.fromHeight(120),
@@ -699,13 +789,41 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       decoration: InputDecoration(
         hintText: 'Search screenshots...',
         prefixIcon: const Icon(Icons.search),
-        suffixIcon: provider.searchQuery.isNotEmpty
-            ? IconButton(icon: const Icon(Icons.clear), onPressed: _clearSearch)
-            : null,
+        suffixIcon: _buildSearchSuffix(provider),
       ),
       onChanged: _onSearchChanged,
       textInputAction: TextInputAction.search,
     );
+  }
+
+  Widget? _buildSearchSuffix(ScreenshotProvider provider) {
+    final actions = <Widget>[];
+    if (_voice.isSupported) {
+      actions.add(
+        IconButton(
+          key: const Key('home-voice-button'),
+          tooltip: _voiceListening ? 'Stop voice search' : 'Voice search',
+          icon: Icon(
+            _voiceListening ? Icons.mic : Icons.mic_none,
+            color: _voiceListening
+                ? Theme.of(context).colorScheme.primary
+                : null,
+          ),
+          onPressed: _toggleVoiceSearch,
+        ),
+      );
+    }
+    if (provider.searchQuery.isNotEmpty) {
+      actions.add(
+        IconButton(
+          icon: const Icon(Icons.clear),
+          tooltip: 'Clear search',
+          onPressed: _clearSearch,
+        ),
+      );
+    }
+    if (actions.isEmpty) return null;
+    return Row(mainAxisSize: MainAxisSize.min, children: actions);
   }
 
   /// Quick filter chips (All, Has Links, Recent) that toggle the smart filter.
@@ -923,6 +1041,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           initialIndex: index,
           items: provider.items,
           clipboardService: _clipboard,
+          voiceInputService: _voice,
         ),
       ),
     );

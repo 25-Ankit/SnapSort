@@ -14,6 +14,7 @@ import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/sync_session.dart';
 import 'package:snap_index/services/ocr/url_extractor.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
+import 'package:snap_index/state/settings_provider.dart';
 import 'package:snap_index/state/sync_provider.dart';
 import 'package:snap_index/ui/screens/viewer_screen.dart';
 import 'package:snap_index/ui/widgets/tag_note_editor.dart';
@@ -253,11 +254,20 @@ class _SyncScreenState extends State<SyncScreen>
     );
   }
 
+  SettingsProvider? _readSettings() {
+    try {
+      return context.read<SettingsProvider>();
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> _saveRemote(RemoteScreenshotDto item) async {
     final sync = context.read<SyncProvider>();
     final local = context.read<ScreenshotProvider>();
+    final promptAgain = _readSettings()?.duplicateSavePrompt ?? true;
 
-    if (sync.isRemoteScreenshotSaved(item.assetId)) {
+    if (promptAgain && sync.isRemoteScreenshotSaved(item.assetId)) {
       final saveAgain = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(

@@ -26,6 +26,12 @@ dependencies:
   equatable: ^2.0.5
   qr_flutter: ^4.1.0
   mobile_scanner: ^5.2.3
+  shared_preferences: ^2.5.0
+  # On-device Android speech recognition for voice search and note dictation.
+  # Guarded so desktop builds and tests never touch the native channel.
+  # 7.2.0+ reads `flutter.compileSdkVersion` from the plugin Gradle project,
+  # which Flutter 3.24.3 does not populate; 7.1.0 is the newest compatible.
+  speech_to_text: ">=7.0.0 <7.2.0"
   # Windows desktop power features. Calls are guarded at runtime so Android
   # keeps its existing gallery/ML Kit flow untouched.
   super_clipboard: ^0.8.24

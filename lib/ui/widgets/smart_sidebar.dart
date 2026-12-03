@@ -11,6 +11,7 @@ import 'package:provider/provider.dart';
 import 'package:snap_index/data/models/smart_filter.dart';
 import 'package:snap_index/services/storage/windows_folder_adapter.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
+import 'package:snap_index/ui/screens/settings_screen.dart';
 
 class SmartSidebar extends StatelessWidget {
   const SmartSidebar({super.key});
@@ -75,13 +76,30 @@ class _SidebarContentState extends State<_SidebarContent> {
         children: [
           // Header
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
-            child: Text(
-              'Smart Folders',
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w600,
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
+            padding: const EdgeInsets.fromLTRB(16, 8, 8, 0),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Smart Folders',
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  key: const Key('sidebar-settings-button'),
+                  tooltip: 'Settings',
+                  icon: const Icon(Icons.settings_outlined, size: 20),
+                  onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => const SettingsScreen(),
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
 
@@ -426,6 +444,20 @@ class _DrawerContent extends StatelessWidget {
                           ),
                       overflow: TextOverflow.ellipsis,
                     ),
+                  ),
+                  IconButton(
+                    key: const Key('drawer-settings-button'),
+                    tooltip: 'Settings',
+                    icon: const Icon(Icons.settings_outlined),
+                    onPressed: () {
+                      Navigator.pop(context);
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => const SettingsScreen(),
+                        ),
+                      );
+                    },
                   ),
                   IconButton(
                     icon: const Icon(Icons.close),

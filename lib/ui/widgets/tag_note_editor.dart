@@ -1,17 +1,25 @@
 // Inline #tag chips + 1-line note editor for ViewerScreen details sheet.
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
+import 'package:snap_index/services/voice/voice_input_service.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
+import 'package:snap_index/state/settings_provider.dart';
 
 class TagNoteEditor extends StatefulWidget {
   const TagNoteEditor({
     super.key,
     required this.item,
+    this.voiceInputService,
   });
 
   final ScreenshotItem item;
+
+  /// Injectable so note dictation can be tested without the speech plugin.
+  final VoiceInputService? voiceInputService;
 
   @override
   State<TagNoteEditor> createState() => _TagNoteEditorState();
@@ -25,6 +33,9 @@ class _TagNoteEditorState extends State<TagNoteEditor> {
   final FocusNode _tagFocusNode = FocusNode();
   bool _hasChanges = false;
   bool _saving = false;
+  late final VoiceInputService _voice;
+  bool _voiceListening = false;
+  String _noteVoicePrefix = '';
 
   @override
   void initState() {
@@ -32,6 +43,7 @@ class _TagNoteEditorState extends State<TagNoteEditor> {
     _tags = List.from(widget.item.tags);
     _noteController = TextEditingController(text: widget.item.note);
     _noteController.addListener(_onNoteChanged);
+    _voice = widget.voiceInputService ?? VoiceInputService.instance;
   }
 
   @override
@@ -61,11 +73,73 @@ class _TagNoteEditorState extends State<TagNoteEditor> {
 
   @override
   void dispose() {
+    unawaited(_voice.cancel());
     _noteController.removeListener(_onNoteChanged);
     _noteController.dispose();
     _tagInputController.dispose();
     _tagFocusNode.dispose();
     super.dispose();
+  }
+
+  String? _voiceLocale() {
+    try {
+      return context.read<SettingsProvider>().voiceLocaleId;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _toggleVoiceNote() async {
+    if (!_voice.isSupported) return;
+    if (_voiceListening || _voice.isListening) {
+      await _voice.stopListening();
+      if (mounted) setState(() => _voiceListening = false);
+      return;
+    }
+
+    _noteVoicePrefix = _noteController.text;
+    final result = await _voice.startListening(
+      localeId: _voiceLocale(),
+      mode: VoiceInputMode.dictation,
+      onResult: (text, isFinal) {
+        if (!mounted || text.trim().isEmpty) return;
+        final prefix = _noteVoicePrefix;
+        final joiner =
+            prefix.isEmpty || prefix.endsWith(' ') || prefix.endsWith('\n')
+                ? ''
+                : ' ';
+        final next = '$prefix$joiner$text';
+        _noteController.text = next;
+        _noteController.selection =
+            TextSelection.collapsed(offset: next.length);
+        setState(() {
+          _hasChanges = true;
+          if (isFinal) _voiceListening = false;
+        });
+      },
+      onError: (message) {
+        if (!mounted) return;
+        setState(() => _voiceListening = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(message)),
+        );
+      },
+      onDone: () {
+        if (mounted) setState(() => _voiceListening = false);
+      },
+    );
+
+    if (!mounted) return;
+    if (!result.started) {
+      setState(() => _voiceListening = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(result.message ?? 'Voice input is unavailable.'),
+        ),
+      );
+      return;
+    }
+    setState(() => _voiceListening = true);
   }
 
   void _addTag(String tag) {
@@ -235,6 +309,21 @@ class _TagNoteEditorState extends State<TagNoteEditor> {
                 ),
               ),
             ),
+            if (_voice.isSupported)
+              Padding(
+                padding: const EdgeInsets.only(left: 4),
+                child: IconButton(
+                  key: const Key('note-voice-button'),
+                  tooltip: _voiceListening ? 'Stop dictation' : 'Dictate note',
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(
+                    _voiceListening ? Icons.mic : Icons.mic_none,
+                    size: 20,
+                    color: _voiceListening ? colorScheme.primary : null,
+                  ),
+                  onPressed: _toggleVoiceNote,
+                ),
+              ),
           ],
         ),
 

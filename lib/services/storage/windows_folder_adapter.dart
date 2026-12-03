@@ -226,6 +226,11 @@ class WindowsFolderAdapter implements ScreenshotStorage {
     await _changes.close();
   }
 
+  /// Drops cached thumbnails so the next grid paint re-reads files from disk.
+  void clearThumbnailCache() {
+    _thumbnailCache.clear();
+  }
+
   void _cacheThumbnail(String key, Uint8List bytes) {
     if (_thumbnailCache.length >= _thumbnailCacheLimit) {
       _thumbnailCache.remove(_thumbnailCache.keys.first);
