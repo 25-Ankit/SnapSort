@@ -124,6 +124,7 @@ class RuleEngine {
     // Package identifiers such as `com.whatsapp` or `com.example.app`.
     if (raw.contains('.')) {
       final last = raw.split('.').last;
+      if (_isOpaqueIdentifier(last)) return null;
       final lastKey = _normalize(last);
       final lastAlias = _appAliases[lastKey];
       if (lastAlias != null) return lastAlias;
@@ -131,10 +132,44 @@ class RuleEngine {
       return null;
     }
 
+    // Reject opaque machine identifiers (hex hashes, UUIDs, random IDs) before
+    // treating a token as an app label. Android 15/16 often append these to
+    // screenshot filenames, which used to leak into Source App as gibberish.
+    if (_isOpaqueIdentifier(raw)) return null;
+
     // Only alphabetic tokens are treated as app labels; timestamps and numeric
     // suffixes are ignored.
     if (_isAlphabeticToken(raw)) return _titleCase(raw);
     return null;
+  }
+
+  /// True for tokens that are almost certainly machine-generated IDs rather
+  /// than human-readable app names.
+  static bool _isOpaqueIdentifier(String raw) {
+    final value = raw.trim();
+    if (value.isEmpty) return false;
+
+    // UUIDs with hyphens (8-4-4-4-12).
+    if (RegExp(
+      r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
+      caseSensitive: false,
+    ).hasMatch(value)) {
+      return true;
+    }
+
+    final compact = value.replaceAll(RegExp(r'[^A-Za-z0-9]'), '');
+    if (compact.isEmpty) return false;
+
+    // Hex hashes such as `a1b2c3d4e5f6a7b8` (12+ characters).
+    if (compact.length >= 12 && RegExp(r'^[a-fA-F0-9]+$').hasMatch(compact)) {
+      return true;
+    }
+
+    // Random alphanumeric IDs that are mostly digits.
+    final digits = compact.replaceAll(RegExp(r'[^0-9]'), '').length;
+    if (digits > 0 && digits / compact.length > 0.5) return true;
+
+    return false;
   }
 
   static String _normalize(String value) =>

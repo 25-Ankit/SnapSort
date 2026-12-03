@@ -1,6 +1,7 @@
 // Host-server lifecycle, pairing state, and active remote-client connection.
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
@@ -37,6 +38,7 @@ class SyncProvider extends ChangeNotifier with WidgetsBindingObserver {
   String? _errorMessage;
   String? _remoteDevice;
   int _remoteCount = 0;
+  final Set<String> _savedRemoteAssetIds = <String>{};
 
   bool get isHosting => _isHosting;
   bool get isStartingHost => _isStartingHost;
@@ -48,6 +50,37 @@ class SyncProvider extends ChangeNotifier with WidgetsBindingObserver {
   int get remoteCount => _remoteCount;
   String? get errorMessage => _errorMessage;
   List<String> get hostAddresses => _server?.localAddresses ?? const [];
+
+  /// True when this remote screenshot was already saved during the current
+  /// connection (used for the "Save again?" confirmation).
+  bool isRemoteScreenshotSaved(String assetId) =>
+      _savedRemoteAssetIds.contains(assetId);
+
+  /// Normalizes low-level socket/timeout failures into a user-facing message.
+  static String friendlyError(Object error) {
+    if (isConnectionError(error)) return 'Host disconnected or unreachable';
+    final message = error.toString();
+    return message.startsWith('Exception: ')
+        ? message.substring('Exception: '.length)
+        : message;
+  }
+
+  /// Detects transport-level failures that mean the host went away rather
+  /// than a protocol/authentication error.
+  static bool isConnectionError(Object error) {
+    if (error is SocketException ||
+        error is TimeoutException ||
+        error is HttpException) {
+      return true;
+    }
+    final message = error.toString().toLowerCase();
+    return message.contains('errno = 111') ||
+        message.contains('connection refused') ||
+        message.contains('connection reset') ||
+        message.contains('network is unreachable') ||
+        message.contains('host is unreachable') ||
+        message.contains('timed out');
+  }
 
   ScreenshotStorage get storage => _storage;
 
@@ -140,7 +173,9 @@ class SyncProvider extends ChangeNotifier with WidgetsBindingObserver {
       return true;
     } catch (error) {
       client.close();
-      _errorMessage = 'Connection failed: $error';
+      _errorMessage = isConnectionError(error)
+          ? friendlyError(error)
+          : 'Connection failed: ${friendlyError(error)}';
       return false;
     } finally {
       _isConnecting = false;
@@ -180,6 +215,7 @@ class SyncProvider extends ChangeNotifier with WidgetsBindingObserver {
     _remoteSession = null;
     _remoteDevice = null;
     _remoteCount = 0;
+    _savedRemoteAssetIds.clear();
     _notify();
   }
 
@@ -224,16 +260,19 @@ class SyncProvider extends ChangeNotifier with WidgetsBindingObserver {
     return client.fetchFile(assetId);
   }
 
-  Future<String> saveRemoteScreenshot(RemoteScreenshotDto item) async {
+  Future<ScreenshotItem> saveRemoteScreenshot(RemoteScreenshotDto item) async {
     final client = _client;
     if (client == null) {
       throw const SyncClientException(400, 'No remote device connected');
     }
-    return client.saveRemoteScreenshot(
+    final saved = await client.saveRemoteScreenshot(
       item,
       storage: _storage,
       database: _db,
     );
+    _savedRemoteAssetIds.add(item.assetId);
+    _notify();
+    return saved;
   }
 
   Future<String> pushLocalScreenshot(ScreenshotItem item) async {

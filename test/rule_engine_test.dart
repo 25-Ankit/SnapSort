@@ -75,6 +75,34 @@ void main() {
         'Mynotes',
       );
     });
+
+    test('rejects hex hashes, UUIDs, and random alphanumeric IDs', () {
+      const opaqueSuffixes = [
+        'a1b2c3d4e5f6a7b8',
+        'deadbeef1234',
+        '550e8400-e29b-41d4-a716-446655440000',
+        'ab12cd34ef56g78h90',
+        'a1234567890bcdefg',
+      ];
+      for (final suffix in opaqueSuffixes) {
+        expect(
+          RuleEngine.sourceAppFromPath(
+            '/sdcard/Screenshots/Screenshot_20261130-154500_$suffix.png',
+          ),
+          'Other',
+          reason: suffix,
+        );
+      }
+
+      // Package-style names should reject an opaque final segment too.
+      expect(
+        RuleEngine.sourceAppFromPath(
+          '/sdcard/Screenshots/Screenshot_20261130-154500_com.example.'
+          'a1b2c3d4e5f6a7b8.png',
+        ),
+        'Other',
+      );
+    });
   });
 
   group('deviceTypeFromDimensions', () {

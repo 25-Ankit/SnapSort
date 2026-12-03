@@ -3,6 +3,7 @@
 // FTS5 may be unavailable.
 
 import 'dart:async';
+import 'dart:convert';
 import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:snap_index/core/constants.dart';
@@ -462,8 +463,7 @@ class DatabaseService {
     String note,
   ) async {
     final db = await database;
-    final tagsJson =
-        '["${tags.map((t) => t.replaceAll('"', '\\"')).join('","')}"]';
+    final tagsJson = jsonEncode(tags);
     // Use a transaction to update both tables atomically
     await db.transaction((txn) async {
       // Update main table

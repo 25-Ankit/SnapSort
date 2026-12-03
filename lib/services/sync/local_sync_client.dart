@@ -97,7 +97,8 @@ class LocalSyncClient {
   }
 
   /// Downloads a remote image, imports it into local storage, and indexes it.
-  Future<String> saveRemoteScreenshot(
+  /// Returns the saved local item so callers can open it in the viewer.
+  Future<ScreenshotItem> saveRemoteScreenshot(
     RemoteScreenshotDto item, {
     required ScreenshotStorage storage,
     DatabaseService? database,
@@ -117,19 +118,21 @@ class LocalSyncClient {
       throw const SyncClientException(500, 'Local import failed');
     }
 
-    final localItem = item.toScreenshotItem(
-      assetId: imported.id,
-      filePath: imported.filePath,
-    ).copyWith(
-      createdAt: item.createdAt > 0
-          ? item.createdAt
-          : imported.createdAt.millisecondsSinceEpoch,
-      width: item.width > 0 ? item.width : imported.width,
-      height: item.height > 0 ? item.height : imported.height,
-      indexedAt: DateTime.now().millisecondsSinceEpoch,
-    );
+    final localItem = item
+        .toScreenshotItem(
+          assetId: imported.id,
+          filePath: imported.filePath,
+        )
+        .copyWith(
+          createdAt: item.createdAt > 0
+              ? item.createdAt
+              : imported.createdAt.millisecondsSinceEpoch,
+          width: item.width > 0 ? item.width : imported.width,
+          height: item.height > 0 ? item.height : imported.height,
+          indexedAt: DateTime.now().millisecondsSinceEpoch,
+        );
     await db.upsertScreenshot(localItem);
-    return imported.id;
+    return localItem;
   }
 
   /// Uploads a local screenshot to the host via multipart/form-data.

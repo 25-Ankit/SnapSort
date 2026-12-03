@@ -9,6 +9,7 @@ import 'package:provider/provider.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/services/desktop/clipboard_service.dart';
 import 'package:snap_index/services/desktop/drag_service.dart';
+import 'package:snap_index/services/ocr/url_extractor.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
 import 'package:snap_index/ui/widgets/tag_note_editor.dart';
 
@@ -30,7 +31,8 @@ class ViewerScreen extends StatefulWidget {
   State<ViewerScreen> createState() => _ViewerScreenState();
 }
 
-class _ViewerScreenState extends State<ViewerScreen> {
+class _ViewerScreenState extends State<ViewerScreen>
+    with SingleTickerProviderStateMixin {
   late PageController _pageController;
   late int _currentIndex;
   late final ClipboardService _clipboard;
@@ -38,25 +40,97 @@ class _ViewerScreenState extends State<ViewerScreen> {
   ScreenshotItem get _currentItem => widget.items[_currentIndex];
   bool _showDetailsSheet = false;
 
+  double _currentScale = 1;
+  double _dragOffset = 0;
+  double _dragOpacity = 1;
+  late final AnimationController _dragResetController;
+  Animation<double>? _dragResetAnimation;
+
   @override
   void initState() {
     super.initState();
     _currentIndex = widget.initialIndex;
     _pageController = PageController(initialPage: widget.initialIndex);
     _clipboard = widget.clipboardService ?? DesktopClipboardService();
+    _dragResetController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 180),
+    )..addListener(_onDragResetTick);
   }
 
   @override
   void dispose() {
+    _dragResetController.dispose();
     _pageController.dispose();
     _shortcutFocusNode.dispose();
     super.dispose();
   }
 
+  void _onDragResetTick() {
+    final animation = _dragResetAnimation;
+    if (animation == null || !mounted) return;
+    setState(() {
+      _dragOffset = animation.value;
+      _dragOpacity = _opacityForOffset(_dragOffset);
+    });
+  }
+
+  double _opacityForOffset(double offset) {
+    final height = MediaQuery.sizeOf(context).height;
+    if (height <= 0) return 1;
+    return (1 - offset / (height * 0.55)).clamp(0.15, 1.0).toDouble();
+  }
+
   void _onPageChanged(int index) {
+    _dragResetController.stop();
     setState(() {
       _currentIndex = index;
-      _showDetailsSheet = false;
+      _currentScale = 1;
+      _dragOffset = 0;
+      _dragOpacity = 1;
+    });
+  }
+
+  void _onPageScaleChanged(double scale) {
+    final clamped = scale < 1 ? 1.0 : scale;
+    if ((clamped - _currentScale).abs() < 0.01) return;
+    setState(() => _currentScale = clamped);
+  }
+
+  bool get _canDragToDismiss => _currentScale <= 1.05;
+
+  void _onVerticalDragUpdate(DragUpdateDetails details) {
+    if (!_canDragToDismiss) return;
+    _dragResetController.stop();
+    final next =
+        (_dragOffset + details.delta.dy).clamp(0.0, double.infinity).toDouble();
+    setState(() {
+      _dragOffset = next;
+      _dragOpacity = _opacityForOffset(next);
+    });
+  }
+
+  void _onVerticalDragEnd(DragEndDetails details) {
+    if (!_canDragToDismiss) return;
+    final velocity = details.primaryVelocity ?? 0;
+    if (_dragOffset > 120 || velocity > 700) {
+      Navigator.of(context).pop();
+      return;
+    }
+    _animateDragBack();
+  }
+
+  void _animateDragBack() {
+    if (_dragOffset <= 0) return;
+    _dragResetAnimation = Tween<double>(begin: _dragOffset, end: 0).animate(
+      CurvedAnimation(parent: _dragResetController, curve: Curves.easeOut),
+    );
+    _dragResetController.forward(from: 0).whenComplete(() {
+      if (!mounted) return;
+      setState(() {
+        _dragOffset = 0;
+        _dragOpacity = 1;
+      });
     });
   }
 
@@ -228,18 +302,34 @@ class _ViewerScreenState extends State<ViewerScreen> {
         focusNode: _shortcutFocusNode,
         autofocus: true,
         child: Scaffold(
-          backgroundColor: Colors.black,
+          backgroundColor: Colors.black.withOpacity(_dragOpacity),
           body: Stack(
             children: [
-              // Full-screen image with pinch-to-zoom
-              PageView.builder(
-                controller: _pageController,
-                onPageChanged: _onPageChanged,
-                itemCount: widget.items.length,
-                itemBuilder: (context, index) {
-                  final currentItem = widget.items[index];
-                  return _buildImageViewer(currentItem);
-                },
+              // Full-screen image with pinch-to-zoom. The vertical drag
+              // recognizer only participates while the current page is not
+              // zoomed in, so PageView horizontal swipes still work.
+              GestureDetector(
+                key: const Key('viewer-drag-dismiss'),
+                behavior: HitTestBehavior.opaque,
+                onVerticalDragUpdate:
+                    _canDragToDismiss ? _onVerticalDragUpdate : null,
+                onVerticalDragEnd:
+                    _canDragToDismiss ? _onVerticalDragEnd : null,
+                child: Transform.translate(
+                  offset: Offset(0, _dragOffset),
+                  child: PageView.builder(
+                    controller: _pageController,
+                    physics: _currentScale > 1.05
+                        ? const NeverScrollableScrollPhysics()
+                        : const PageScrollPhysics(),
+                    onPageChanged: _onPageChanged,
+                    itemCount: widget.items.length,
+                    itemBuilder: (context, index) {
+                      final currentItem = widget.items[index];
+                      return _buildImageViewer(currentItem, index);
+                    },
+                  ),
+                ),
               ),
 
               // Top app bar with category/app badge
@@ -341,18 +431,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
     );
   }
 
-  Widget _buildImageViewer(ScreenshotItem item) {
-    final viewer = InteractiveViewer(
-      minScale: 1,
-      maxScale: 5,
-      child: Center(
-        child: _StoredImage(
-          assetId: item.assetId,
-          fit: BoxFit.contain,
-        ),
-      ),
-    );
-
+  Widget _buildImageViewer(ScreenshotItem item, int index) {
     return ScreenshotDragWrapper(
       assetId: item.assetId,
       filePath: item.filePath,
@@ -360,43 +439,59 @@ class _ViewerScreenState extends State<ViewerScreen> {
           .read<ScreenshotProvider>()
           .storage
           .loadFileBytes(item.assetId),
-      child: viewer,
+      child: _ZoomableScreenshot(
+        assetId: item.assetId,
+        onScaleChanged: (scale) {
+          if (index == _currentIndex) _onPageScaleChanged(scale);
+        },
+      ),
     );
   }
 
   Widget _buildDetailsSheet() {
-    return DraggableScrollableSheet(
-      initialChildSize: 0.5,
-      minChildSize: 0.3,
-      maxChildSize: 0.95,
-      builder: (context, scrollController) {
-        return Container(
-          decoration: BoxDecoration(
-            color: Theme.of(context).colorScheme.surface,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
-          ),
-          child: Column(
-            children: [
-              // Drag handle
-              Container(
-                margin: const EdgeInsets.only(top: 12),
-                width: 40,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: Colors.grey,
-                  borderRadius: BorderRadius.circular(2),
-                ),
+    final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+    return Positioned.fill(
+      child: AnimatedPadding(
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOut,
+        padding: EdgeInsets.only(bottom: keyboardInset),
+        child: DraggableScrollableSheet(
+          initialChildSize: 0.5,
+          minChildSize: 0.3,
+          maxChildSize: 0.95,
+          builder: (context, scrollController) {
+            return Container(
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.surface,
+                borderRadius:
+                    const BorderRadius.vertical(top: Radius.circular(20)),
               ),
-              // Tabs for OCR Text and Tags/Notes
-              _DetailsTabs(
-                currentItem: _currentItem,
-                onCopyText: _copyText,
-                scrollController: scrollController,
+              child: Column(
+                children: [
+                  // Drag handle
+                  Container(
+                    margin: const EdgeInsets.only(top: 12),
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: Colors.grey,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                  // Tabs for OCR Text and Tags/Notes
+                  Expanded(
+                    child: _DetailsTabs(
+                      currentItem: _currentItem,
+                      onCopyText: _copyText,
+                      scrollController: scrollController,
+                    ),
+                  ),
+                ],
               ),
-            ],
-          ),
-        );
-      },
+            );
+          },
+        ),
+      ),
     );
   }
 }
@@ -477,12 +572,25 @@ class _OcrTextTab extends StatelessWidget {
   final VoidCallback onCopyText;
   final ScrollController scrollController;
 
+  Future<void> _copyLink(BuildContext context, String url) async {
+    await Clipboard.setData(ClipboardData(text: url));
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Link copied: $url')),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final links = <String>{
+      ...currentItem.detectedUrls,
+      ...UrlExtractor.extract(currentItem.extractedText),
+    }.toList();
+
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
           child: Row(
             children: [
               Text(
@@ -492,10 +600,10 @@ class _OcrTextTab extends StatelessWidget {
                     ),
               ),
               const Spacer(),
-              IconButton(
+              TextButton.icon(
                 onPressed: onCopyText,
-                icon: const Icon(Icons.copy),
-                tooltip: 'Copy all text',
+                icon: const Icon(Icons.copy, size: 18),
+                label: const Text('Copy All'),
               ),
             ],
           ),
@@ -503,14 +611,57 @@ class _OcrTextTab extends StatelessWidget {
         Expanded(
           child: SingleChildScrollView(
             controller: scrollController,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: SelectableText(
-              currentItem.extractedText.isEmpty
-                  ? 'No text detected in this screenshot.'
-                  : currentItem.extractedText,
-              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                    height: 1.5,
+            padding: EdgeInsets.fromLTRB(
+              16,
+              0,
+              16,
+              16 + MediaQuery.viewInsetsOf(context).bottom,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SelectableText(
+                  key: const Key('ocr-selectable-text'),
+                  currentItem.extractedText.isEmpty
+                      ? 'No text detected in this screenshot.'
+                      : currentItem.extractedText,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        height: 1.5,
+                      ),
+                ),
+                if (links.isNotEmpty) ...[
+                  const SizedBox(height: 20),
+                  Text(
+                    'Links',
+                    style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
                   ),
+                  const SizedBox(height: 8),
+                  ...links.map(
+                    (url) => Card(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      child: ListTile(
+                        key: ValueKey('ocr-link-$url'),
+                        dense: true,
+                        leading: const Icon(Icons.link, size: 20),
+                        title: Text(
+                          url,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: IconButton(
+                          key: ValueKey('copy-link-$url'),
+                          tooltip: 'Copy Link',
+                          icon: const Icon(Icons.copy, size: 18),
+                          onPressed: () => _copyLink(context, url),
+                        ),
+                        onTap: () => _copyLink(context, url),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
         ),
@@ -526,8 +677,12 @@ class _TagsNoteTab extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return SingleChildScrollView(
-      controller: ScrollController(),
-      padding: const EdgeInsets.all(16),
+      padding: EdgeInsets.fromLTRB(
+        16,
+        16,
+        16,
+        16 + MediaQuery.viewInsetsOf(context).bottom,
+      ),
       child: TagNoteEditor(item: currentItem),
     );
   }
@@ -561,6 +716,63 @@ class _ActionButton extends StatelessWidget {
       ),
       style: TextButton.styleFrom(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      ),
+    );
+  }
+}
+
+/// Pinch-to-zoom image that reports its current scale so the parent can
+/// disable PageView physics and drag-to-dismiss while zoomed in.
+class _ZoomableScreenshot extends StatefulWidget {
+  const _ZoomableScreenshot({
+    required this.assetId,
+    required this.onScaleChanged,
+  });
+
+  final String assetId;
+  final ValueChanged<double> onScaleChanged;
+
+  @override
+  State<_ZoomableScreenshot> createState() => _ZoomableScreenshotState();
+}
+
+class _ZoomableScreenshotState extends State<_ZoomableScreenshot> {
+  final TransformationController _transformationController =
+      TransformationController();
+  double _scale = 1;
+
+  @override
+  void initState() {
+    super.initState();
+    _transformationController.addListener(_handleTransform);
+  }
+
+  @override
+  void dispose() {
+    _transformationController.removeListener(_handleTransform);
+    _transformationController.dispose();
+    super.dispose();
+  }
+
+  void _handleTransform() {
+    final scale = _transformationController.value.getMaxScaleOnAxis();
+    if ((scale - _scale).abs() < 0.01) return;
+    _scale = scale;
+    widget.onScaleChanged(scale);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return InteractiveViewer(
+      transformationController: _transformationController,
+      minScale: 1,
+      maxScale: 5,
+      panEnabled: _scale > 1.05,
+      child: Center(
+        child: _StoredImage(
+          assetId: widget.assetId,
+          fit: BoxFit.contain,
+        ),
       ),
     );
   }

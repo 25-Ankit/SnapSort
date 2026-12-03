@@ -12,8 +12,11 @@ import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/sync_session.dart';
+import 'package:snap_index/services/ocr/url_extractor.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
 import 'package:snap_index/state/sync_provider.dart';
+import 'package:snap_index/ui/screens/viewer_screen.dart';
+import 'package:snap_index/ui/widgets/tag_note_editor.dart';
 
 class SyncScreen extends StatefulWidget {
   const SyncScreen({super.key});
@@ -204,10 +207,27 @@ class _SyncScreenState extends State<SyncScreen>
       setState(() => _remoteItems = items);
     } catch (error) {
       if (!mounted) return;
-      setState(() => _remoteError = '$error');
+      setState(() => _remoteError = SyncProvider.friendlyError(error));
     } finally {
       if (mounted) setState(() => _loadingRemote = false);
     }
+  }
+
+  Future<void> _reconnect() async {
+    final sync = context.read<SyncProvider>();
+    final session = sync.remoteSession;
+    if (session == null) {
+      _tabs.animateTo(1);
+      return;
+    }
+    final connected = await sync.connect(session);
+    if (!mounted) return;
+    if (!connected) {
+      _showMessage(sync.errorMessage ?? 'Host disconnected or unreachable');
+      return;
+    }
+    setState(() => _remoteError = null);
+    await _loadRemote();
   }
 
   void _onSearchChanged(String value) {
@@ -220,33 +240,14 @@ class _SyncScreenState extends State<SyncScreen>
   }
 
   Future<void> _viewRemote(RemoteScreenshotDto item) async {
-    final sync = context.read<SyncProvider>();
-    await showDialog<void>(
-      context: context,
-      builder: (context) => Dialog(
-        backgroundColor: Colors.black,
-        insetPadding: const EdgeInsets.all(12),
-        child: Stack(
-          children: [
-            SizedBox(
-              width: double.infinity,
-              height: MediaQuery.of(context).size.height * 0.8,
-              child: _RemoteFullImage(
-                loader: () => sync.fetchRemoteFile(item.assetId),
-              ),
-            ),
-            Positioned(
-              top: 4,
-              right: 4,
-              child: IconButton(
-                icon: const Icon(Icons.close, color: Colors.white),
-                style: IconButton.styleFrom(
-                  backgroundColor: Colors.black54,
-                ),
-                onPressed: () => Navigator.pop(context),
-              ),
-            ),
-          ],
+    final index = _remoteItems.indexWhere(
+      (remote) => remote.assetId == item.assetId,
+    );
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => RemoteViewerScreen(
+          items: List<RemoteScreenshotDto>.unmodifiable(_remoteItems),
+          initialIndex: index < 0 ? 0 : index,
         ),
       ),
     );
@@ -255,14 +256,65 @@ class _SyncScreenState extends State<SyncScreen>
   Future<void> _saveRemote(RemoteScreenshotDto item) async {
     final sync = context.read<SyncProvider>();
     final local = context.read<ScreenshotProvider>();
+
+    if (sync.isRemoteScreenshotSaved(item.assetId)) {
+      final saveAgain = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Save again?'),
+          content: const Text(
+            'This photo has been saved to your gallery recently.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      );
+      if (saveAgain != true || !mounted) return;
+    }
+
     try {
-      await sync.saveRemoteScreenshot(item);
+      final saved = await sync.saveRemoteScreenshot(item);
       if (!mounted) return;
-      _showMessage('Saved to this device');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text('Saved to this device'),
+          action: SnackBarAction(
+            label: 'View',
+            onPressed: () => _openSavedScreenshot(saved),
+          ),
+        ),
+      );
       unawaited(local.refresh());
     } catch (error) {
-      if (mounted) _showMessage('Save failed: $error');
+      if (mounted) {
+        _showMessage('Save failed: ${SyncProvider.friendlyError(error)}');
+      }
     }
+  }
+
+  void _openSavedScreenshot(ScreenshotItem saved) {
+    if (!mounted) return;
+    final local = context.read<ScreenshotProvider>();
+    final index =
+        local.items.indexWhere((item) => item.assetId == saved.assetId);
+    final items = index >= 0 ? local.items : <ScreenshotItem>[saved];
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ViewerScreen(
+          initialIndex: index >= 0 ? index : 0,
+          items: items,
+        ),
+      ),
+    );
   }
 
   Future<void> _deleteRemote(RemoteScreenshotDto item) async {
@@ -305,7 +357,9 @@ class _SyncScreenState extends State<SyncScreen>
       });
       _showMessage('Deleted on remote device');
     } catch (error) {
-      if (mounted) _showMessage('Delete failed: $error');
+      if (mounted) {
+        _showMessage('Delete failed: ${SyncProvider.friendlyError(error)}');
+      }
     }
   }
 
@@ -384,7 +438,9 @@ class _SyncScreenState extends State<SyncScreen>
         unawaited(_loadRemote());
       }
     } catch (error) {
-      if (mounted) _showMessage('Push failed: $error');
+      if (mounted) {
+        _showMessage('Push failed: ${SyncProvider.friendlyError(error)}');
+      }
     }
   }
 
@@ -475,9 +531,10 @@ class _SyncScreenState extends State<SyncScreen>
                       const SizedBox(width: 8),
                       Text(
                         'Hosting as ${session.device}',
-                        style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w600,
-                            ),
+                        style:
+                            Theme.of(context).textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
                       ),
                     ],
                   ),
@@ -784,8 +841,9 @@ class _SyncScreenState extends State<SyncScreen>
                     ),
                     IconButton(
                       tooltip: 'Refresh',
-                      onPressed:
-                          _loadingRemote ? null : () => unawaited(_loadRemote()),
+                      onPressed: _loadingRemote
+                          ? null
+                          : () => unawaited(_loadRemote()),
                       icon: const Icon(Icons.refresh),
                     ),
                     IconButton(
@@ -869,9 +927,10 @@ class _SyncScreenState extends State<SyncScreen>
                             ],
                             onChanged: (value) {
                               setState(() {
-                                _remoteApp = value == null || value == 'All Apps'
-                                    ? null
-                                    : value;
+                                _remoteApp =
+                                    value == null || value == 'All Apps'
+                                        ? null
+                                        : value;
                               });
                               unawaited(_loadRemote());
                             },
@@ -887,7 +946,14 @@ class _SyncScreenState extends State<SyncScreen>
         if (_remoteError != null)
           Padding(
             padding: const EdgeInsets.all(12),
-            child: _buildErrorCard(_remoteError!),
+            child: _buildErrorCard(
+              _remoteError!,
+              action: TextButton.icon(
+                onPressed: _reconnect,
+                icon: const Icon(Icons.refresh),
+                label: const Text('Reconnect'),
+              ),
+            ),
           ),
         Expanded(
           child: _loadingRemote && _remoteItems.isEmpty
@@ -931,7 +997,7 @@ class _SyncScreenState extends State<SyncScreen>
     );
   }
 
-  Widget _buildErrorCard(String message) {
+  Widget _buildErrorCard(String message, {Widget? action}) {
     return Card(
       color: Theme.of(context).colorScheme.errorContainer,
       child: Padding(
@@ -951,6 +1017,7 @@ class _SyncScreenState extends State<SyncScreen>
                 ),
               ),
             ),
+            if (action != null) action,
           ],
         ),
       ),
@@ -1047,22 +1114,527 @@ class _RemoteTileState extends State<_RemoteTile> {
   }
 }
 
-class _RemoteFullImage extends StatefulWidget {
-  const _RemoteFullImage({required this.loader});
+/// Full-screen remote gallery viewer with horizontal paging, pinch-to-zoom,
+/// drag-to-dismiss, and an OCR / tags & note details sheet.
+class RemoteViewerScreen extends StatefulWidget {
+  const RemoteViewerScreen({
+    super.key,
+    required this.items,
+    required this.initialIndex,
+  });
 
-  final Future<Uint8List> Function() loader;
+  final List<RemoteScreenshotDto> items;
+  final int initialIndex;
 
   @override
-  State<_RemoteFullImage> createState() => _RemoteFullImageState();
+  State<RemoteViewerScreen> createState() => _RemoteViewerScreenState();
 }
 
-class _RemoteFullImageState extends State<_RemoteFullImage> {
+class _RemoteViewerScreenState extends State<RemoteViewerScreen>
+    with SingleTickerProviderStateMixin {
+  late final PageController _pageController;
+  late int _currentIndex;
+  bool _showDetails = false;
+
+  double _currentScale = 1;
+  double _dragOffset = 0;
+  double _dragOpacity = 1;
+  late final AnimationController _dragResetController;
+  Animation<double>? _dragResetAnimation;
+
+  RemoteScreenshotDto get _currentItem => widget.items[_currentIndex];
+
+  @override
+  void initState() {
+    super.initState();
+    _currentIndex = widget.initialIndex;
+    _pageController = PageController(initialPage: widget.initialIndex);
+    _dragResetController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 180),
+    )..addListener(_onDragResetTick);
+  }
+
+  @override
+  void dispose() {
+    _dragResetController.dispose();
+    _pageController.dispose();
+    super.dispose();
+  }
+
+  void _onDragResetTick() {
+    final animation = _dragResetAnimation;
+    if (animation == null || !mounted) return;
+    setState(() {
+      _dragOffset = animation.value;
+      _dragOpacity = _opacityForOffset(_dragOffset);
+    });
+  }
+
+  double _opacityForOffset(double offset) {
+    final height = MediaQuery.sizeOf(context).height;
+    if (height <= 0) return 1;
+    return (1 - offset / (height * 0.55)).clamp(0.15, 1.0).toDouble();
+  }
+
+  void _onPageChanged(int index) {
+    _dragResetController.stop();
+    setState(() {
+      _currentIndex = index;
+      _currentScale = 1;
+      _dragOffset = 0;
+      _dragOpacity = 1;
+    });
+  }
+
+  void _onPageScaleChanged(double scale) {
+    final clamped = scale < 1 ? 1.0 : scale;
+    if ((clamped - _currentScale).abs() < 0.01) return;
+    setState(() => _currentScale = clamped);
+  }
+
+  bool get _canDragToDismiss => _currentScale <= 1.05;
+
+  void _onVerticalDragUpdate(DragUpdateDetails details) {
+    if (!_canDragToDismiss) return;
+    _dragResetController.stop();
+    final next =
+        (_dragOffset + details.delta.dy).clamp(0.0, double.infinity).toDouble();
+    setState(() {
+      _dragOffset = next;
+      _dragOpacity = _opacityForOffset(next);
+    });
+  }
+
+  void _onVerticalDragEnd(DragEndDetails details) {
+    if (!_canDragToDismiss) return;
+    final velocity = details.primaryVelocity ?? 0;
+    if (_dragOffset > 120 || velocity > 700) {
+      Navigator.of(context).pop();
+      return;
+    }
+    _animateDragBack();
+  }
+
+  void _animateDragBack() {
+    if (_dragOffset <= 0) return;
+    _dragResetAnimation = Tween<double>(begin: _dragOffset, end: 0).animate(
+      CurvedAnimation(parent: _dragResetController, curve: Curves.easeOut),
+    );
+    _dragResetController.forward(from: 0).whenComplete(() {
+      if (!mounted) return;
+      setState(() {
+        _dragOffset = 0;
+        _dragOpacity = 1;
+      });
+    });
+  }
+
+  Widget _buildDetailsSheet() {
+    final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+    return Positioned.fill(
+      child: AnimatedPadding(
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOut,
+        padding: EdgeInsets.only(bottom: keyboardInset),
+        child: DraggableScrollableSheet(
+          initialChildSize: 0.5,
+          minChildSize: 0.3,
+          maxChildSize: 0.95,
+          builder: (context, scrollController) {
+            return Container(
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.surface,
+                borderRadius:
+                    const BorderRadius.vertical(top: Radius.circular(20)),
+              ),
+              child: Column(
+                children: [
+                  Container(
+                    margin: const EdgeInsets.only(top: 12),
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: Colors.grey,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                  Expanded(
+                    child: _RemoteDetailsTabs(
+                      currentItem: _currentItem,
+                      scrollController: scrollController,
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final sync = context.read<SyncProvider>();
+    final item = _currentItem;
+
+    return Scaffold(
+      backgroundColor: Colors.black.withOpacity(_dragOpacity),
+      body: Stack(
+        children: [
+          GestureDetector(
+            key: const Key('remote-viewer-drag-dismiss'),
+            behavior: HitTestBehavior.opaque,
+            onVerticalDragUpdate:
+                _canDragToDismiss ? _onVerticalDragUpdate : null,
+            onVerticalDragEnd: _canDragToDismiss ? _onVerticalDragEnd : null,
+            child: Transform.translate(
+              offset: Offset(0, _dragOffset),
+              child: PageView.builder(
+                controller: _pageController,
+                physics: _currentScale > 1.05
+                    ? const NeverScrollableScrollPhysics()
+                    : const PageScrollPhysics(),
+                onPageChanged: _onPageChanged,
+                itemCount: widget.items.length,
+                itemBuilder: (context, index) {
+                  final remote = widget.items[index];
+                  return _RemoteZoomableImage(
+                    key: ValueKey('remote-image-${remote.assetId}'),
+                    assetId: remote.assetId,
+                    loader: () => sync.fetchRemoteFile(remote.assetId),
+                    onScaleChanged: (scale) {
+                      if (index == _currentIndex) _onPageScaleChanged(scale);
+                    },
+                  );
+                },
+              ),
+            ),
+          ),
+          SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.all(8),
+              child: Row(
+                children: [
+                  IconButton(
+                    onPressed: () => Navigator.pop(context),
+                    icon: const Icon(Icons.close, color: Colors.white),
+                    style: IconButton.styleFrom(
+                      backgroundColor: Colors.black.withOpacity(0.5),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  CategoryAppBadge(
+                    smartCategory: item.smartCategory,
+                    sourceApp: item.sourceApp,
+                  ),
+                  const Spacer(),
+                  Text(
+                    '${_currentIndex + 1} / ${widget.items.length}',
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                  const Spacer(),
+                  const SizedBox(width: 48),
+                ],
+              ),
+            ),
+          ),
+          if (_showDetails) _buildDetailsSheet(),
+        ],
+      ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: () => setState(() => _showDetails = !_showDetails),
+        backgroundColor: Colors.black.withOpacity(0.7),
+        child: Icon(
+          _showDetails ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_up,
+          color: Colors.white,
+        ),
+      ),
+    );
+  }
+}
+
+class _RemoteDetailsTabs extends StatefulWidget {
+  const _RemoteDetailsTabs({
+    required this.currentItem,
+    required this.scrollController,
+  });
+
+  final RemoteScreenshotDto currentItem;
+  final ScrollController scrollController;
+
+  @override
+  State<_RemoteDetailsTabs> createState() => _RemoteDetailsTabsState();
+}
+
+class _RemoteDetailsTabsState extends State<_RemoteDetailsTabs>
+    with SingleTickerProviderStateMixin {
+  late final TabController _tabController;
+
+  @override
+  void initState() {
+    super.initState();
+    _tabController = TabController(length: 2, vsync: this);
+  }
+
+  @override
+  void dispose() {
+    _tabController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        TabBar(
+          controller: _tabController,
+          tabs: const [
+            Tab(text: 'OCR Text'),
+            Tab(text: 'Tags & Note'),
+          ],
+          labelStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+        ),
+        Expanded(
+          child: TabBarView(
+            controller: _tabController,
+            children: [
+              _RemoteOcrTextTab(
+                currentItem: widget.currentItem,
+                scrollController: widget.scrollController,
+              ),
+              _RemoteTagsNoteTab(currentItem: widget.currentItem),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _RemoteOcrTextTab extends StatelessWidget {
+  const _RemoteOcrTextTab({
+    required this.currentItem,
+    required this.scrollController,
+  });
+
+  final RemoteScreenshotDto currentItem;
+  final ScrollController scrollController;
+
+  Future<void> _copyText(BuildContext context) async {
+    await Clipboard.setData(ClipboardData(text: currentItem.extractedText));
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Text copied to clipboard')),
+    );
+  }
+
+  Future<void> _copyLink(BuildContext context, String url) async {
+    await Clipboard.setData(ClipboardData(text: url));
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Link copied: $url')),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final links = <String>{
+      ...currentItem.detectedUrls,
+      ...UrlExtractor.extract(currentItem.extractedText),
+    }.toList();
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
+          child: Row(
+            children: [
+              Text(
+                'Extracted Text',
+                style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+              ),
+              const Spacer(),
+              TextButton.icon(
+                onPressed: () => _copyText(context),
+                icon: const Icon(Icons.copy, size: 18),
+                label: const Text('Copy All'),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: SingleChildScrollView(
+            controller: scrollController,
+            padding: EdgeInsets.fromLTRB(
+              16,
+              0,
+              16,
+              16 + MediaQuery.viewInsetsOf(context).bottom,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SelectableText(
+                  currentItem.extractedText.isEmpty
+                      ? 'No text detected in this screenshot.'
+                      : currentItem.extractedText,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        height: 1.5,
+                      ),
+                ),
+                if (links.isNotEmpty) ...[
+                  const SizedBox(height: 20),
+                  Text(
+                    'Links',
+                    style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                  ),
+                  const SizedBox(height: 8),
+                  ...links.map(
+                    (url) => Card(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      child: ListTile(
+                        key: ValueKey('remote-ocr-link-$url'),
+                        dense: true,
+                        leading: const Icon(Icons.link, size: 20),
+                        title: Text(
+                          url,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: IconButton(
+                          key: ValueKey('remote-copy-link-$url'),
+                          tooltip: 'Copy Link',
+                          icon: const Icon(Icons.copy, size: 18),
+                          onPressed: () => _copyLink(context, url),
+                        ),
+                        onTap: () => _copyLink(context, url),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _RemoteTagsNoteTab extends StatelessWidget {
+  const _RemoteTagsNoteTab({required this.currentItem});
+
+  final RemoteScreenshotDto currentItem;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return ListView(
+      padding: EdgeInsets.fromLTRB(
+        16,
+        16,
+        16,
+        16 + MediaQuery.viewInsetsOf(context).bottom,
+      ),
+      children: [
+        Text(
+          'Tags',
+          style: theme.textTheme.labelMedium?.copyWith(
+            fontWeight: FontWeight.w600,
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 8),
+        if (currentItem.tags.isEmpty)
+          Text(
+            'No tags on the remote device.',
+            style: theme.textTheme.bodyMedium,
+          )
+        else
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: currentItem.tags
+                .map((tag) => Chip(label: Text('#$tag')))
+                .toList(),
+          ),
+        const SizedBox(height: 20),
+        Text(
+          'Note',
+          style: theme.textTheme.labelMedium?.copyWith(
+            fontWeight: FontWeight.w600,
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 8),
+        SelectableText(
+          currentItem.note.isEmpty
+              ? 'No note on the remote device.'
+              : currentItem.note,
+          style: theme.textTheme.bodyMedium,
+        ),
+      ],
+    );
+  }
+}
+
+class _RemoteZoomableImage extends StatefulWidget {
+  const _RemoteZoomableImage({
+    super.key,
+    required this.assetId,
+    required this.loader,
+    required this.onScaleChanged,
+  });
+
+  final String assetId;
+  final Future<Uint8List> Function() loader;
+  final ValueChanged<double> onScaleChanged;
+
+  @override
+  State<_RemoteZoomableImage> createState() => _RemoteZoomableImageState();
+}
+
+class _RemoteZoomableImageState extends State<_RemoteZoomableImage> {
+  final TransformationController _transformationController =
+      TransformationController();
   late Future<Uint8List> _future;
+  double _scale = 1;
 
   @override
   void initState() {
     super.initState();
     _future = widget.loader();
+    _transformationController.addListener(_handleTransform);
+  }
+
+  @override
+  void didUpdateWidget(covariant _RemoteZoomableImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.assetId != widget.assetId) {
+      _future = widget.loader();
+    }
+  }
+
+  @override
+  void dispose() {
+    _transformationController.removeListener(_handleTransform);
+    _transformationController.dispose();
+    super.dispose();
+  }
+
+  void _handleTransform() {
+    final scale = _transformationController.value.getMaxScaleOnAxis();
+    if ((scale - _scale).abs() < 0.01) return;
+    _scale = scale;
+    widget.onScaleChanged(scale);
   }
 
   @override
@@ -1075,6 +1647,30 @@ class _RemoteFullImageState extends State<_RemoteFullImage> {
             child: CircularProgressIndicator(color: Colors.white),
           );
         }
+        if (snapshot.hasError) {
+          return Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(
+                  Icons.wifi_off,
+                  color: Colors.white70,
+                  size: 48,
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  SyncProvider.friendlyError(snapshot.error!),
+                  style: const TextStyle(color: Colors.white),
+                ),
+                const SizedBox(height: 8),
+                TextButton(
+                  onPressed: () => setState(() => _future = widget.loader()),
+                  child: const Text('Retry'),
+                ),
+              ],
+            ),
+          );
+        }
         final bytes = snapshot.data;
         if (bytes == null || bytes.isEmpty) {
           return const Center(
@@ -1082,8 +1678,10 @@ class _RemoteFullImageState extends State<_RemoteFullImage> {
           );
         }
         return InteractiveViewer(
+          transformationController: _transformationController,
           minScale: 1,
           maxScale: 5,
+          panEnabled: _scale > 1.05,
           child: Center(
             child: Image.memory(bytes, fit: BoxFit.contain),
           ),
