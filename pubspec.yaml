@@ -43,6 +43,7 @@ dev_dependencies:
   flutter_lints: ^4.0.0
   sqlite3: ^2.9.0
   msix: ^3.18.0
+  flutter_launcher_icons: ^0.14.4
 
 # Microsoft Store packaging. Replace `identity_name` and `publisher` with the
 # exact values shown in Partner Center before running `dart run msix:create
@@ -53,9 +54,22 @@ msix_config:
   identity_name: AnkitMishra.SnapSort
   publisher: CN=00000000-0000-0000-0000-000000000000
   msix_version: 1.0.0.0
-  logo_path: windows/runner/resources/app_icon.ico
+  logo_path: assets/icon/app_icon.png
   capabilities: internetClient, internetClientServer, privateNetworkClientServer, picturesLibrary
   store: true
+
+flutter_launcher_icons:
+  android: true
+  ios: false
+  min_sdk_android: 21
+  image_path: "assets/icon/app_icon.png"
+  adaptive_icon_background: "#111A19"
+  adaptive_icon_foreground: "assets/icon/app_icon.png"
+  adaptive_icon_foreground_inset: 16
+  windows:
+    generate: true
+    image_path: "assets/icon/app_icon.png"
+    icon_size: 256
 
 flutter:
   uses-material-design: true

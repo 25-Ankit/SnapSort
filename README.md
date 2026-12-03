@@ -1,35 +1,58 @@
-# SnapSort — Screen Organizer
+# SnapSort — Offline Screenshot Search &amp; Organizer
 
-SnapSort is a fast, free, offline-first screenshot organizer. It indexes local
-screenshots with on-device OCR and makes them instantly searchable.
+<p align="center">
+  <img src="docs/assets/banner.png" alt="SnapSort banner" width="100%" max-width="1024">
+</p>
 
-## Platforms
+<p align="center">
+  <a href="#-download">
+    <img src="docs/assets/btn-download.svg" alt="Download SnapSort">
+  </a>
+</p>
 
-- **Android 10–16 (API 29–36)** — `armeabi-v7a` and `arm64-v8a`
-- **Windows Desktop** — Windows 10/11 x64
+---
 
-## Phase 1 Status
+## 🧩 This is SnapSort
 
-Implemented:
+**100% offline screenshot search** — every screenshot indexed on-device with ML Kit OCR, zero cloud, zero subscriptions.
 
-- SnapSort branding (Android label, app title, home app bar)
-- Android 10–16 storage permissions, including limited/selected photo access
-- Windows runner scaffold and `sqflite_common_ffi` initialization
-- Cross-platform `ScreenshotStorage` abstraction:
-  - `AndroidGalleryAdapter` (`photo_manager`)
-  - `WindowsFolderAdapter` (`dart:io` scan + watcher)
-- SQLite schema **v3** with `file_path`, dimensions, source/device/category
-  metadata, `#tags`, and 1-line notes; FTS4 indexes OCR text, tags, and notes
-- v2 → v3 migration preserving existing rows
+**Smart organization** — automatic folders by source app, custom tags, one-line notes, and full-text search across OCR, tags, and notes.
 
-## Development
+**Local Wi-Fi/hotspot QR sync** — pair Android and Windows instantly over LAN, drag-and-drop screenshots between devices with no internet required.
 
-```bash
-flutter pub get
-flutter analyze
-flutter test
-flutter build apk --debug
-```
+---
 
-The internal Dart package name remains `snap_index`, and the database file is
-still `snap_index.db`.
+## 🚀 What you can do
+
+- **Offline OCR &amp; voice search** — ML Kit text recognition runs entirely on device; speak queries with Android speech-to-text.
+- **Automatic Smart Folders** — screenshots grouped by source app (Chrome, WhatsApp, Slack, etc.) without manual sorting.
+- **Native viewer gestures** — pinch-to-zoom grid, swipe between full-screen photos, drag-to-close, selectable OCR text/links, inline notes.
+- **Two-way offline QR sync** — generate a QR code on one device, scan on the other; transfer over Wi-Fi Direct/hotspot + Windows drag-and-drop.
+
+---
+
+## 📦 Download
+
+| Platform | Architectures | Download |
+|---|---|---|
+| **Android 11 – 16** | `arm64-v8a` (64-bit) | <a href="https://github.com/25-Ankit/SnapSort/releases/latest/download/SnapSort-Android-11-to-16-arm64.apk"><img src="docs/assets/btn-android-modern.svg" alt="Android 11 – 16 (64-bit)"></a> |
+| **Android 10 &amp; Older** | `armeabi-v7a` (32-bit) | <a href="https://github.com/25-Ankit/SnapSort/releases/latest/download/SnapSort-Android-10-arm32.apk"><img src="docs/assets/btn-android-legacy.svg" alt="Android 10 &amp; Older (32-bit)"></a> |
+| **Windows 10 / 11** | `x64` | <a href="https://github.com/25-Ankit/SnapSort/releases/latest/download/SnapSort-Windows-x64.zip"><img src="docs/assets/btn-windows.svg" alt="Windows 10 / 11 (x64)"></a> |
+
+> **Compatibility note:** Android 11+ (API 30+) requires the 64-bit ARM build. Android 10 and older (API 29 and below) use the 32-bit ARM build. Both are split from the same release.
+
+---
+
+## 🔒 100% Offline &amp; Private
+
+- No network permission required for core features (OCR, search, organization).
+- Optional Wi-Fi sync uses local hotspot/Direct only — never touches the internet.
+- No accounts, no telemetry, no analytics, no cloud.
+
+---
+
+## 👥 Community
+
+- **Issues &amp; feedback:** [GitHub Issues](https://github.com/25-Ankit/SnapSort/issues)
+- **Releases &amp; changelogs:** [GitHub Releases](https://github.com/25-Ankit/SnapSort/releases)
+- Built by **Ankit Mishra** — open source, free forever.
