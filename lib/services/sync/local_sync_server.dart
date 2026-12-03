@@ -38,8 +38,15 @@ class LocalSyncServer {
     Random? random,
   })  : _storage = storage,
         _db = database ?? DatabaseService.instance,
-        _deviceName = deviceName ?? PlatformUtils.deviceName,
         _platform = platform ?? PlatformUtils.platformName,
+        // Sanitize an explicitly supplied name as well, so Android can never
+        // advertise "localhost" in the QR payload or /ping response.
+        _deviceName = deviceName == null
+            ? PlatformUtils.deviceName
+            : PlatformUtils.deviceNameFrom(
+                rawHostname: deviceName,
+                platform: platform ?? PlatformUtils.platformName,
+              ),
         _random = random ?? Random.secure();
 
   static const int _maxUploadBytes = 50 * 1024 * 1024;
@@ -82,9 +89,7 @@ class LocalSyncServer {
     final lan = await PlatformUtils.resolveLanEndpoint();
     // On a loopback-only test/demo setup, still produce a usable pairing JSON.
     final advertisedIp = lan.primary.isNotEmpty ? lan.primary : '127.0.0.1';
-    _localAddresses = lan.all.isEmpty
-        ? <String>[advertisedIp]
-        : lan.all;
+    _localAddresses = lan.all.isEmpty ? <String>[advertisedIp] : lan.all;
 
     _session = SyncSession(
       device: _deviceName,
@@ -121,9 +126,7 @@ class LocalSyncServer {
 
   String _generateToken() {
     final bytes = List<int>.generate(32, (_) => _random.nextInt(256));
-    return bytes
-        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
-        .join();
+    return bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
   }
 
   Future<void> _handleRequest(HttpRequest request) async {
@@ -266,8 +269,8 @@ class LocalSyncServer {
       return;
     }
 
-    final requestedSize = (_int(request.uri.queryParameters['size']) ?? 300)
-        .clamp(32, 1024);
+    final requestedSize =
+        (_int(request.uri.queryParameters['size']) ?? 300).clamp(32, 1024);
     var bytes = await _storage.loadThumbnail(id, size: requestedSize);
     bytes ??= await _storage.loadFileBytes(id);
     if (bytes == null || bytes.isEmpty) {

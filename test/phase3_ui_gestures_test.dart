@@ -162,7 +162,8 @@ Widget _homeApp(ScreenshotProvider provider) {
 
 int _gridColumns(WidgetTester tester) {
   final grid = tester.widget<SliverGrid>(find.byType(SliverGrid).first);
-  final delegate = grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
+  final delegate =
+      grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
   return delegate.crossAxisCount;
 }
 
@@ -178,22 +179,41 @@ void _usePhoneSurface(WidgetTester tester) {
 void _pinch(
   WidgetTester tester, {
   required double scale,
-  bool start = true,
-  bool end = false,
+  bool end = true,
 }) {
-  final detector = tester.widget<GestureDetector>(
+  final listener = tester.widget<Listener>(
     find.byKey(const Key('gallery-pinch-detector')),
   );
-  if (start) {
-    detector.onScaleStart!(ScaleStartDetails(pointerCount: 2));
-  }
-  if (scale != 1.0) {
-    detector.onScaleUpdate!(
-      ScaleUpdateDetails(pointerCount: 2, scale: scale),
-    );
-  }
+  const mid = Offset(200, 400);
+  const initialHalfDistance = 100.0;
+  final halfDistance = initialHalfDistance * scale;
+
+  listener.onPointerDown!(
+    const PointerDownEvent(pointer: 1, position: Offset(100, 400)),
+  );
+  listener.onPointerDown!(
+    const PointerDownEvent(pointer: 2, position: Offset(300, 400)),
+  );
+  listener.onPointerMove!(
+    PointerMoveEvent(
+      pointer: 1,
+      position: mid - Offset(halfDistance, 0),
+    ),
+  );
+  listener.onPointerMove!(
+    PointerMoveEvent(
+      pointer: 2,
+      position: mid + Offset(halfDistance, 0),
+    ),
+  );
+
   if (end) {
-    detector.onScaleEnd!(ScaleEndDetails());
+    listener.onPointerUp!(
+      const PointerUpEvent(pointer: 1, position: Offset(100, 400)),
+    );
+    listener.onPointerUp!(
+      const PointerUpEvent(pointer: 2, position: Offset(300, 400)),
+    );
   }
 }
 
@@ -292,8 +312,7 @@ void main() {
     _usePhoneSurface(tester);
     final now = DateTime.now().millisecondsSinceEpoch;
     final items = [
-      for (var i = 0; i < 4; i++)
-        _item(id: 'tile-$i', createdAt: now - i),
+      for (var i = 0; i < 4; i++) _item(id: 'tile-$i', createdAt: now - i),
     ];
     final storage = _FakeStorage(_storageFor(items));
     final provider = await _prepareProvider(
@@ -308,34 +327,44 @@ void main() {
     expect(_gridColumns(tester), 2);
 
     // Pinch in: one step per gesture, 2 -> 3 -> 4, then clamped.
+    _pinch(tester, scale: 0.5, end: false);
+    await tester.pump();
+    expect(_gridColumns(tester), 3);
+
+    // A second move inside the same pinch must not jump again.
+    final listener = tester.widget<Listener>(
+      find.byKey(const Key('gallery-pinch-detector')),
+    );
+    listener.onPointerMove!(
+      const PointerMoveEvent(pointer: 2, position: Offset(220, 400)),
+    );
+    await tester.pump();
+    expect(_gridColumns(tester), 3);
+    listener.onPointerUp!(
+      const PointerUpEvent(pointer: 1, position: Offset(100, 400)),
+    );
+    listener.onPointerUp!(
+      const PointerUpEvent(pointer: 2, position: Offset(220, 400)),
+    );
+
     _pinch(tester, scale: 0.5);
-    await tester.pump();
-    expect(_gridColumns(tester), 3);
-
-    _pinch(tester, scale: 0.5, start: false);
-    await tester.pump();
-    // The same gesture must not jump again.
-    expect(_gridColumns(tester), 3);
-    _pinch(tester, scale: 1.0, start: false, end: true);
-
-    _pinch(tester, scale: 0.5, end: true);
     await tester.pump();
     expect(_gridColumns(tester), 4);
 
-    _pinch(tester, scale: 0.5, end: true);
+    _pinch(tester, scale: 0.5);
     await tester.pump();
     expect(_gridColumns(tester), 4, reason: 'compact max is 4');
 
     // Pinch out: 4 -> 3 -> 2, then clamped.
-    _pinch(tester, scale: 1.5, end: true);
+    _pinch(tester, scale: 1.5);
     await tester.pump();
     expect(_gridColumns(tester), 3);
 
-    _pinch(tester, scale: 1.5, end: true);
+    _pinch(tester, scale: 1.5);
     await tester.pump();
     expect(_gridColumns(tester), 2);
 
-    _pinch(tester, scale: 1.5, end: true);
+    _pinch(tester, scale: 1.5);
     await tester.pump();
     expect(_gridColumns(tester), 2, reason: 'compact min is 2');
   });

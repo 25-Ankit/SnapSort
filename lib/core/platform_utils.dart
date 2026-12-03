@@ -30,8 +30,7 @@ class LanEndpoint {
   List<String> get all => [if (primary.isNotEmpty) primary, ...secondary];
 
   @override
-  String toString() =>
-      'LanEndpoint(primary: $primary, secondary: $secondary)';
+  String toString() => 'LanEndpoint(primary: $primary, secondary: $secondary)';
 }
 
 class PlatformUtils {
@@ -46,21 +45,53 @@ class PlatformUtils {
     return 'unknown';
   }
 
-  static String get deviceName {
-    try {
-      final host = Platform.localHostname.trim();
-      if (host.isNotEmpty) return host;
-    } catch (_) {
-      // Platform.localHostname can throw on restricted platforms.
-    }
-    switch (platformName) {
+  /// Clean, human-readable fallback for a platform whose hostname is unusable.
+  static String fallbackDeviceName(String platform) {
+    switch (platform.toLowerCase()) {
       case 'android':
         return 'Android Device';
       case 'windows':
-        return 'Windows-PC';
+        return 'Windows PC';
+      case 'ios':
+        return 'iPhone / iPad';
+      case 'macos':
+        return 'Mac';
+      case 'linux':
+        return 'Linux PC';
       default:
         return 'SnapSort Device';
     }
+  }
+
+  /// Normalizes a raw hostname into something worth showing in pairing UI.
+  ///
+  /// Android frequently reports `localhost`, an empty string, or a loopback
+  /// address; advertising that would make the QR payload look broken. The same
+  /// applies to desktop machines with an unconfigured hostname.
+  static String deviceNameFrom({
+    required String? rawHostname,
+    required String platform,
+  }) {
+    final host = (rawHostname ?? '').trim();
+    final lower = host.toLowerCase();
+    final unusable = host.isEmpty ||
+        lower == 'localhost' ||
+        lower == 'localhost.localdomain' ||
+        lower == '127.0.0.1' ||
+        lower == '::1' ||
+        lower == '0.0.0.0';
+    if (!unusable) return host;
+    return fallbackDeviceName(platform);
+  }
+
+  static String get deviceName {
+    String? host;
+    try {
+      host = Platform.localHostname;
+    } catch (_) {
+      // Platform.localHostname can throw on restricted platforms.
+    }
+    return deviceNameFrom(rawHostname: host, platform: platformName);
   }
 
   /// True for the three RFC1918 IPv4 ranges (10/8, 172.16/12, 192.168/16).
@@ -90,13 +121,31 @@ class PlatformUtils {
       return LanEndpoint.empty;
     }
 
+    return resolveLanAdapters(
+      adapters.map(
+        (adapter) => LanAdapterInfo(
+          adapter.name,
+          adapter.addresses
+              .where((address) => address.type == InternetAddressType.IPv4)
+              .map((address) => address.address)
+              .toList(growable: false),
+        ),
+      ),
+    );
+  }
+
+  /// Pure, testable adapter selection used by [resolveLanEndpoint].
+  ///
+  /// Wi-Fi/hotspot adapters (`wlan*`, `ap*`, `swlan*`) always outrank mobile
+  /// cellular (`rmnet*`, `ccmni*`, `pdp*`, `wwan*`) and VPN/tunnel (`tun*`,
+  /// `tap*`) interfaces, which can expose a private address but are not on the
+  /// same network as the phone scanning the QR code.
+  static LanEndpoint resolveLanAdapters(Iterable<LanAdapterInfo> adapters) {
     final candidates = <_LanCandidate>[];
     final seen = <String>{};
 
     for (final adapter in adapters) {
-      for (final address in adapter.addresses) {
-        if (address.type != InternetAddressType.IPv4) continue;
-        final raw = address.address;
+      for (final raw in adapter.addresses) {
         if (!isPrivateIpv4(raw)) continue;
         if (!seen.add(raw)) continue;
         candidates.add(
@@ -141,16 +190,41 @@ class PlatformUtils {
       score += 50;
     }
 
-    // Physical Wi-Fi / hotspot interfaces are the common pairing path.
-    if (name.contains('wlan') ||
+    // Physical Wi-Fi / hotspot interfaces are the common pairing path and
+    // must always win over cellular/VPN adapters.
+    final isWifiOrHotspot = name.contains('wlan') ||
         name.contains('wifi') ||
         name.contains('wi-fi') ||
         name.contains('ap0') ||
         name.contains('swlan') ||
         name.contains('hotspot') ||
         name == 'en0' ||
-        name.startsWith('wl')) {
+        name.startsWith('wl');
+    if (isWifiOrHotspot) {
       score += 40;
+    }
+
+    // Android cellular interfaces can expose 10.x/172.x private addresses but
+    // are never reachable from another device over the local hotspot link.
+    final isCellular = name.startsWith('rmnet') ||
+        name.startsWith('ccmni') ||
+        name.startsWith('pdp') ||
+        name.startsWith('wwan') ||
+        name.contains('cell') ||
+        name.contains('mobile');
+    if (isCellular) {
+      score -= 200;
+    }
+
+    // VPN/tunnel interfaces are similarly unusable for direct LAN pairing.
+    final isTunnel = name.startsWith('tun') ||
+        name.startsWith('tap') ||
+        name.contains('tailscale') ||
+        name.contains('zerotier') ||
+        name.contains('wireguard') ||
+        name.contains('vpn');
+    if (isTunnel) {
+      score -= 200;
     }
 
     // Virtual adapters often expose 172.x addresses and are usually not
@@ -165,10 +239,6 @@ class PlatformUtils {
         name.contains('docker') ||
         name.contains('virbr') ||
         name.contains('br-') ||
-        name.contains('tun') ||
-        name.contains('tap') ||
-        name.contains('tailscale') ||
-        name.contains('zerotier') ||
         name.contains('loopback')) {
       score -= 80;
     }
@@ -187,6 +257,14 @@ class PlatformUtils {
     }
     return result;
   }
+}
+
+/// Lightweight, injectable view of a network adapter for LAN ranking tests.
+class LanAdapterInfo {
+  const LanAdapterInfo(this.name, this.addresses);
+
+  final String name;
+  final List<String> addresses;
 }
 
 class _LanCandidate {

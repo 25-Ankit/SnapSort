@@ -6,18 +6,29 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:snap_index/core/constants.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
+import 'package:snap_index/services/desktop/drag_service.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
 
 class ScreenshotTile extends StatefulWidget {
   final ScreenshotItem item;
   final VoidCallback onTap;
   final bool hasLinks;
+  final bool focused;
+
+  /// Desktop hover affordances (shown on wide Windows layouts).
+  final bool showHoverActions;
+  final VoidCallback? onCopy;
+  final VoidCallback? onDelete;
 
   const ScreenshotTile({
     super.key,
     required this.item,
     required this.onTap,
     this.hasLinks = false,
+    this.focused = false,
+    this.showHoverActions = false,
+    this.onCopy,
+    this.onDelete,
   });
 
   @override
@@ -26,6 +37,7 @@ class ScreenshotTile extends StatefulWidget {
 
 class _ScreenshotTileState extends State<ScreenshotTile> {
   Future<Uint8List?>? _thumbnail;
+  bool _hovering = false;
 
   @override
   void initState() {
@@ -50,36 +62,95 @@ class _ScreenshotTileState extends State<ScreenshotTile> {
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      onTap: widget.onTap,
-      borderRadius: BorderRadius.circular(12),
+    final colorScheme = Theme.of(context).colorScheme;
+    final showActions = widget.showHoverActions &&
+        (widget.focused || _hovering) &&
+        (widget.onCopy != null || widget.onDelete != null);
+
+    final tile = MouseRegion(
+      onEnter: (_) => setState(() => _hovering = true),
+      onExit: (_) => setState(() => _hovering = false),
       child: Stack(
         fit: StackFit.expand,
         children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(12),
-            child: _buildThumbnail(),
-          ),
-          // Link indicator overlay
-          if (widget.hasLinks)
-            Positioned(
-              top: 6,
-              right: 6,
-              child: Container(
-                padding: const EdgeInsets.all(4),
-                decoration: BoxDecoration(
-                  color: Colors.black.withOpacity(0.7),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: const Icon(
-                  Icons.link,
-                  color: Colors.white,
-                  size: 14,
-                ),
+          AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color:
+                    widget.focused ? colorScheme.primary : Colors.transparent,
+                width: 2,
               ),
             ),
+            child: InkWell(
+              onTap: widget.onTap,
+              borderRadius: BorderRadius.circular(12),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: _buildThumbnail(),
+                  ),
+                  // Link indicator overlay
+                  if (widget.hasLinks)
+                    Positioned(
+                      top: 6,
+                      right: 6,
+                      child: Container(
+                        padding: const EdgeInsets.all(4),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withOpacity(0.7),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: const Icon(
+                          Icons.link,
+                          color: Colors.white,
+                          size: 14,
+                        ),
+                      ),
+                    ),
+                  if (showActions)
+                    Positioned(
+                      left: 6,
+                      top: 6,
+                      child: Row(
+                        children: [
+                          if (widget.onCopy != null)
+                            _HoverActionButton(
+                              icon: Icons.copy,
+                              tooltip: 'Copy Image',
+                              onPressed: widget.onCopy!,
+                            ),
+                          if (widget.onDelete != null) ...[
+                            const SizedBox(width: 4),
+                            _HoverActionButton(
+                              icon: Icons.delete_outline,
+                              tooltip: 'Delete',
+                              destructive: true,
+                              onPressed: widget.onDelete!,
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
         ],
       ),
+    );
+
+    return ScreenshotDragWrapper(
+      assetId: widget.item.assetId,
+      filePath: widget.item.filePath,
+      loadBytes: () => context
+          .read<ScreenshotProvider>()
+          .storage
+          .loadFileBytes(widget.item.assetId),
+      child: tile,
     );
   }
 
@@ -117,6 +188,37 @@ class _ScreenshotTileState extends State<ScreenshotTile> {
                 height: 18,
                 child: CircularProgressIndicator(strokeWidth: 2),
               ),
+      ),
+    );
+  }
+}
+
+class _HoverActionButton extends StatelessWidget {
+  const _HoverActionButton({
+    required this.icon,
+    required this.tooltip,
+    required this.onPressed,
+    this.destructive = false,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onPressed;
+  final bool destructive;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.black.withOpacity(0.68),
+      shape: const CircleBorder(),
+      child: IconButton(
+        icon: Icon(icon, size: 16),
+        color: destructive ? Colors.redAccent : Colors.white,
+        tooltip: tooltip,
+        visualDensity: VisualDensity.compact,
+        constraints: const BoxConstraints.tightFor(width: 30, height: 30),
+        padding: EdgeInsets.zero,
+        onPressed: onPressed,
       ),
     );
   }

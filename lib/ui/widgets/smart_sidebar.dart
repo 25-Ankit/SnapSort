@@ -2,9 +2,14 @@
 // Wide screens (>= 800): Persistent left sidebar alongside search bar + grid.
 // Compact screens (< 800): Navigation Drawer with full Smart Folders list.
 
+import 'dart:io';
+
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:snap_index/data/models/smart_filter.dart';
+import 'package:snap_index/services/storage/windows_folder_adapter.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
 
 class SmartSidebar extends StatelessWidget {
@@ -15,7 +20,7 @@ class SmartSidebar extends StatelessWidget {
     return Consumer<ScreenshotProvider>(
       builder: (context, provider, _) {
         final isWide = MediaQuery.of(context).size.width >= 800;
-        
+
         if (isWide) {
           return SizedBox(
             width: 280,
@@ -93,6 +98,11 @@ class _SidebarContentState extends State<_SidebarContent> {
           // Source Apps section
           _buildSourceAppsSection(context, provider),
 
+          if (!kIsWeb && Platform.isWindows) ...[
+            const Divider(height: 20, thickness: 1, indent: 16, endIndent: 16),
+            _buildWatchedFoldersSection(context, provider),
+          ],
+
           const Divider(height: 20, thickness: 1, indent: 16, endIndent: 16),
 
           // Has Links toggle
@@ -103,10 +113,11 @@ class _SidebarContentState extends State<_SidebarContent> {
     );
   }
 
-  Widget _buildCategorySection(BuildContext context, ScreenshotProvider provider) {
+  Widget _buildCategorySection(
+      BuildContext context, ScreenshotProvider provider) {
     final filter = provider.smartFilter;
     final counts = provider.smartCategoryCounts;
-    
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -115,15 +126,15 @@ class _SidebarContentState extends State<_SidebarContent> {
           child: Text(
             'Categories',
             style: Theme.of(context).textTheme.labelSmall?.copyWith(
-              fontWeight: FontWeight.w600,
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-            ),
+                  fontWeight: FontWeight.w600,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
           ),
         ),
         ...SmartCategory.filterableValues.map((cat) {
           final isSelected = filter.smartCategory == cat;
-          final count = cat == SmartCategory.all 
-              ? counts.values.fold(0, (a, b) => a + b) 
+          final count = cat == SmartCategory.all
+              ? counts.values.fold(0, (a, b) => a + b)
               : counts[cat.dbValue] ?? 0;
           return _SidebarTile(
             icon: _categoryIcon(cat),
@@ -136,11 +147,12 @@ class _SidebarContentState extends State<_SidebarContent> {
       ],
     );
   }
-  
-  Widget _buildDeviceTypeSection(BuildContext context, ScreenshotProvider provider) {
+
+  Widget _buildDeviceTypeSection(
+      BuildContext context, ScreenshotProvider provider) {
     final filter = provider.smartFilter;
     final counts = provider.deviceTypeCounts;
-    
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -149,9 +161,9 @@ class _SidebarContentState extends State<_SidebarContent> {
           child: Text(
             'Device',
             style: Theme.of(context).textTheme.labelSmall?.copyWith(
-              fontWeight: FontWeight.w600,
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-            ),
+                  fontWeight: FontWeight.w600,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
           ),
         ),
         ...DeviceType.filterableValues.map((dt) {
@@ -170,11 +182,12 @@ class _SidebarContentState extends State<_SidebarContent> {
       ],
     );
   }
-  
-  Widget _buildSourceAppsSection(BuildContext context, ScreenshotProvider provider) {
+
+  Widget _buildSourceAppsSection(
+      BuildContext context, ScreenshotProvider provider) {
     final filter = provider.smartFilter;
     final apps = provider.sourceAppCounts;
-    
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -183,9 +196,9 @@ class _SidebarContentState extends State<_SidebarContent> {
           child: Text(
             'Source Apps',
             style: Theme.of(context).textTheme.labelSmall?.copyWith(
-              fontWeight: FontWeight.w600,
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-            ),
+                  fontWeight: FontWeight.w600,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
           ),
         ),
         _SidebarTile(
@@ -193,7 +206,8 @@ class _SidebarContentState extends State<_SidebarContent> {
           label: 'All Apps',
           count: apps.fold(0, (a, b) => a + b.count),
           selected: filter.sourceApp.isAll,
-          onTap: () => _select(() => provider.setSourceApp(SourceAppFilter.all)),
+          onTap: () =>
+              _select(() => provider.setSourceApp(SourceAppFilter.all)),
         ),
         ...(_showAllApps ? apps : apps.take(_collapsedAppCount)).map(
           (app) => _SidebarTile(
@@ -234,6 +248,94 @@ class _SidebarContentState extends State<_SidebarContent> {
     );
   }
 
+  Future<void> _pickWatchedFolder(ScreenshotProvider provider) async {
+    final path = await getDirectoryPath(
+      confirmButtonText: 'Watch Folder',
+      initialDirectory: WindowsFolderAdapter.defaultScreenshotsFolder(),
+    );
+    if (path == null || path.trim().isEmpty) return;
+    await provider.addWatchedFolder(path);
+  }
+
+  Widget _buildWatchedFoldersSection(
+    BuildContext context,
+    ScreenshotProvider provider,
+  ) {
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 8, 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Watched Folders',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              IconButton(
+                key: const Key('add-watched-folder'),
+                tooltip: 'Add watched folder',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.create_new_folder_outlined, size: 18),
+                onPressed: () => _pickWatchedFolder(provider),
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          child: Text(
+            WindowsFolderAdapter.defaultScreenshotsFolder(),
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        ...provider.watchedFolders.map(
+          (folder) => ListTile(
+            dense: true,
+            visualDensity: VisualDensity.compact,
+            contentPadding: const EdgeInsets.only(left: 16, right: 4),
+            leading: const Icon(Icons.folder_outlined, size: 18),
+            title: Text(
+              folder,
+              style: theme.textTheme.bodySmall,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            trailing: IconButton(
+              key: ValueKey('remove-watched-folder-$folder'),
+              tooltip: 'Stop watching folder',
+              icon: const Icon(Icons.close, size: 16),
+              onPressed: () => provider.removeWatchedFolder(folder),
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.only(left: 8, bottom: 4),
+          child: TextButton.icon(
+            key: const Key('add-watched-folder-button'),
+            onPressed: () => _pickWatchedFolder(provider),
+            icon: const Icon(Icons.add, size: 16),
+            label: const Text('Add Folder'),
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              textStyle: theme.textTheme.bodySmall,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildHasLinksTile(BuildContext context, ScreenshotProvider provider) {
     final filter = provider.smartFilter;
 
@@ -249,7 +351,7 @@ class _SidebarContentState extends State<_SidebarContent> {
           : null,
     );
   }
-  
+
   IconData _categoryIcon(SmartCategory cat) {
     switch (cat) {
       case SmartCategory.all:
@@ -264,7 +366,7 @@ class _SidebarContentState extends State<_SidebarContent> {
         return Icons.folder_open;
     }
   }
-  
+
   IconData _deviceIcon(DeviceType dt) {
     switch (dt) {
       case DeviceType.all:
@@ -277,7 +379,7 @@ class _SidebarContentState extends State<_SidebarContent> {
         return Icons.aspect_ratio;
     }
   }
-  
+
   IconData _appIcon(String app) {
     final lower = app.toLowerCase();
     if (lower.contains('chrome')) return Icons.web;
@@ -285,9 +387,14 @@ class _SidebarContentState extends State<_SidebarContent> {
     if (lower.contains('instagram')) return Icons.camera_alt;
     if (lower.contains('youtube')) return Icons.play_circle;
     if (lower.contains('telegram')) return Icons.send;
-    if (lower.contains('payment') || lower.contains('gpay') || lower.contains('phonepe') || lower.contains('paytm')) return Icons.payment;
+    if (lower.contains('payment') ||
+        lower.contains('gpay') ||
+        lower.contains('phonepe') ||
+        lower.contains('paytm')) return Icons.payment;
     if (lower.contains('facebook')) return Icons.facebook;
-    if (lower.contains('twitter') || lower.contains('x')) return Icons.alternate_email;
+    if (lower.contains('twitter') || lower.contains('x')) {
+      return Icons.alternate_email;
+    }
     if (lower.contains('gmail') || lower.contains('mail')) return Icons.email;
     if (lower.contains('maps')) return Icons.map;
     if (lower.contains('settings')) return Icons.settings;
@@ -315,8 +422,8 @@ class _DrawerContent extends StatelessWidget {
                     child: Text(
                       'Smart Folders',
                       style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.w600,
-                      ),
+                            fontWeight: FontWeight.w600,
+                          ),
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
@@ -381,7 +488,7 @@ class _SidebarTile extends StatelessWidget {
     required this.onTap,
     this.trailing,
   });
-  
+
   final IconData icon;
   final String label;
   final int count;
@@ -393,7 +500,7 @@ class _SidebarTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    
+
     return Material(
       color: selected ? colorScheme.primaryContainer : Colors.transparent,
       child: InkWell(
@@ -405,8 +512,8 @@ class _SidebarTile extends StatelessWidget {
               Icon(
                 icon,
                 size: 20,
-                color: selected 
-                    ? colorScheme.onPrimaryContainer 
+                color: selected
+                    ? colorScheme.onPrimaryContainer
                     : colorScheme.onSurfaceVariant,
               ),
               const SizedBox(width: 12),
@@ -414,8 +521,8 @@ class _SidebarTile extends StatelessWidget {
                 child: Text(
                   label,
                   style: theme.textTheme.bodyMedium?.copyWith(
-                    color: selected 
-                        ? colorScheme.onPrimaryContainer 
+                    color: selected
+                        ? colorScheme.onPrimaryContainer
                         : colorScheme.onSurface,
                     fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
                   ),
@@ -424,18 +531,19 @@ class _SidebarTile extends StatelessWidget {
               ),
               if (count > 0)
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                   decoration: BoxDecoration(
-                    color: selected 
-                        ? colorScheme.primary 
+                    color: selected
+                        ? colorScheme.primary
                         : colorScheme.surfaceContainerHighest,
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: Text(
                     '$count',
                     style: theme.textTheme.labelSmall?.copyWith(
-                      color: selected 
-                          ? colorScheme.onPrimary 
+                      color: selected
+                          ? colorScheme.onPrimary
                           : colorScheme.onSurfaceVariant,
                       fontWeight: FontWeight.w600,
                     ),
@@ -463,7 +571,7 @@ class SmartFilterChips extends StatelessWidget {
       builder: (context, provider, _) {
         final filter = provider.smartFilter;
         final chips = <Widget>[];
-        
+
         // Category chip
         if (filter.smartCategory != SmartCategory.all) {
           chips.add(_FilterChip(
@@ -471,7 +579,7 @@ class SmartFilterChips extends StatelessWidget {
             onDeleted: () => provider.setSmartCategory(SmartCategory.all),
           ));
         }
-        
+
         // Device type chip
         if (filter.deviceType != DeviceType.all) {
           chips.add(_FilterChip(
@@ -479,7 +587,7 @@ class SmartFilterChips extends StatelessWidget {
             onDeleted: () => provider.setDeviceType(DeviceType.all),
           ));
         }
-        
+
         // Source app chip
         if (!filter.sourceApp.isAll) {
           chips.add(_FilterChip(
@@ -487,7 +595,7 @@ class SmartFilterChips extends StatelessWidget {
             onDeleted: () => provider.setSourceApp(SourceAppFilter.all),
           ));
         }
-        
+
         // Has links chip
         if (filter.hasLinks) {
           chips.add(_FilterChip(
@@ -495,19 +603,21 @@ class SmartFilterChips extends StatelessWidget {
             onDeleted: () => provider.setHasLinks(false),
           ));
         }
-        
+
         if (chips.isEmpty) return const SizedBox.shrink();
-        
+
         return SizedBox(
           height: 40,
           child: SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
             child: Row(
-              children: chips.map((c) => Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: c,
-              )).toList(),
+              children: chips
+                  .map((c) => Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: c,
+                      ))
+                  .toList(),
             ),
           ),
         );

@@ -26,12 +26,30 @@ dependencies:
   equatable: ^2.0.5
   qr_flutter: ^4.1.0
   mobile_scanner: ^5.2.3
+  # Windows desktop power features. Calls are guarded at runtime so Android
+  # keeps its existing gallery/ML Kit flow untouched.
+  super_clipboard: ^0.8.24
+  super_drag_and_drop: ^0.8.24
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^4.0.0
   sqlite3: ^2.9.0
+  msix: ^3.18.0
+
+# Microsoft Store packaging. Replace `identity_name` and `publisher` with the
+# exact values shown in Partner Center before running `dart run msix:create
+# --store`; `publisher_display_name` stays "Ankit Mishra".
+msix_config:
+  display_name: SnapSort
+  publisher_display_name: Ankit Mishra
+  identity_name: AnkitMishra.SnapSort
+  publisher: CN=00000000-0000-0000-0000-000000000000
+  msix_version: 1.0.0.0
+  logo_path: windows/runner/resources/app_icon.ico
+  capabilities: internetClient, internetClientServer, privateNetworkClientServer, picturesLibrary
+  store: true
 
 flutter:
   uses-material-design: true

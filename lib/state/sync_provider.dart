@@ -4,6 +4,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
+import 'package:snap_index/core/platform_utils.dart';
 import 'package:snap_index/data/database_service.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/sync_session.dart';
@@ -127,10 +128,12 @@ class SyncProvider extends ChangeNotifier with WidgetsBindingObserver {
       final ping = await client.ping();
       _client = client;
       _remoteSession = session;
-      _remoteDevice =
-          (ping['device'] ?? session.device).toString().trim().isEmpty
-              ? session.device
-              : (ping['device'] ?? session.device).toString();
+      final reported = (ping['device'] ?? session.device).toString().trim();
+      _remoteDevice = reported.isEmpty ||
+              reported.toLowerCase() == 'localhost' ||
+              reported == '127.0.0.1'
+          ? PlatformUtils.fallbackDeviceName(session.platform)
+          : reported;
       final count = ping['count'];
       _remoteCount = count is int ? count : int.tryParse('$count') ?? 0;
       _errorMessage = null;

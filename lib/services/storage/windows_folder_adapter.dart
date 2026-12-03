@@ -17,8 +17,7 @@ class WindowsFolderAdapter implements ScreenshotStorage {
     String? screenshotsFolder,
     List<String> extraFolders = const [],
     Duration watchDebounce = const Duration(milliseconds: 400),
-  })  : _screenshotsFolder =
-            screenshotsFolder ?? _defaultScreenshotsFolder(),
+  })  : _screenshotsFolder = screenshotsFolder ?? _defaultScreenshotsFolder(),
         _extraFolders = List<String>.of(extraFolders),
         _watchDebounce = watchDebounce;
 
@@ -43,6 +42,8 @@ class WindowsFolderAdapter implements ScreenshotStorage {
     '.bmp',
   };
 
+  static String defaultScreenshotsFolder() => _defaultScreenshotsFolder();
+
   static String _defaultScreenshotsFolder() {
     final home = Platform.environment['USERPROFILE'] ??
         Platform.environment['HOME'] ??
@@ -51,6 +52,28 @@ class WindowsFolderAdapter implements ScreenshotStorage {
   }
 
   List<String> get _folders => [_screenshotsFolder, ..._extraFolders];
+
+  List<String> get extraFolders => List.unmodifiable(_extraFolders);
+
+  /// Replaces the user-added folder list and restarts the watchers so newly
+  /// selected locations start appearing in the grid immediately.
+  Future<void> setExtraFolders(List<String> folders) async {
+    _extraFolders
+      ..clear()
+      ..addAll(
+        folders
+            .map((folder) => folder.trim())
+            .where((folder) => folder.isNotEmpty)
+            .map(p.normalize),
+      );
+    for (final subscription in _watchSubscriptions) {
+      await subscription.cancel();
+    }
+    _watchSubscriptions.clear();
+    _watching = false;
+    await _startWatching();
+    _scheduleChange();
+  }
 
   @override
   Stream<void> get changes => _changes.stream;

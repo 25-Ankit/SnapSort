@@ -7,6 +7,8 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:provider/provider.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
+import 'package:snap_index/services/desktop/clipboard_service.dart';
+import 'package:snap_index/services/desktop/drag_service.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
 import 'package:snap_index/ui/widgets/tag_note_editor.dart';
 
@@ -14,10 +16,14 @@ class ViewerScreen extends StatefulWidget {
   final int initialIndex;
   final List<ScreenshotItem> items;
 
+  /// Injectable so widget tests never touch the native clipboard plugin.
+  final ClipboardService? clipboardService;
+
   const ViewerScreen({
     super.key,
     required this.initialIndex,
     required this.items,
+    this.clipboardService,
   });
 
   @override
@@ -27,6 +33,8 @@ class ViewerScreen extends StatefulWidget {
 class _ViewerScreenState extends State<ViewerScreen> {
   late PageController _pageController;
   late int _currentIndex;
+  late final ClipboardService _clipboard;
+  final _shortcutFocusNode = FocusNode(debugLabel: 'viewer-shortcuts');
   ScreenshotItem get _currentItem => widget.items[_currentIndex];
   bool _showDetailsSheet = false;
 
@@ -35,11 +43,13 @@ class _ViewerScreenState extends State<ViewerScreen> {
     super.initState();
     _currentIndex = widget.initialIndex;
     _pageController = PageController(initialPage: widget.initialIndex);
+    _clipboard = widget.clipboardService ?? DesktopClipboardService();
   }
 
   @override
   void dispose() {
     _pageController.dispose();
+    _shortcutFocusNode.dispose();
     super.dispose();
   }
 
@@ -53,6 +63,59 @@ class _ViewerScreenState extends State<ViewerScreen> {
   Future<void> _copyText() async {
     await Clipboard.setData(ClipboardData(text: _currentItem.extractedText));
     _showMessage('Text copied to clipboard');
+  }
+
+  Future<void> _copyImage() async {
+    final storage = context.read<ScreenshotProvider>().storage;
+    final bytes = await storage.loadFileBytes(_currentItem.assetId);
+    if (bytes == null || bytes.isEmpty) {
+      _showMessage('Screenshot image is unavailable.');
+      return;
+    }
+    final copied = await _clipboard.copyImage(
+      bytes,
+      mimeType: imageMimeTypeForBytes(bytes),
+    );
+    _showMessage(
+      copied
+          ? 'Screenshot image copied to clipboard'
+          : 'Image clipboard is available on Windows desktop.',
+    );
+  }
+
+  void _goToPage(int delta) {
+    if (widget.items.isEmpty) return;
+    final next = (_currentIndex + delta).clamp(0, widget.items.length - 1);
+    if (next == _currentIndex) return;
+    _pageController.animateToPage(
+      next,
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOut,
+    );
+  }
+
+  void _handleEscape() {
+    if (_showDetailsSheet) {
+      setState(() => _showDetailsSheet = false);
+      return;
+    }
+    Navigator.maybePop(context);
+  }
+
+  Map<ShortcutActivator, VoidCallback> _shortcutBindings() {
+    return {
+      const SingleActivator(LogicalKeyboardKey.keyC, control: true): () {
+        _copyImage();
+      },
+      const SingleActivator(LogicalKeyboardKey.delete): () {
+        _deleteScreenshot();
+      },
+      const SingleActivator(LogicalKeyboardKey.arrowLeft): () => _goToPage(-1),
+      const SingleActivator(LogicalKeyboardKey.arrowRight): () => _goToPage(1),
+      const SingleActivator(LogicalKeyboardKey.arrowUp): () => _goToPage(-1),
+      const SingleActivator(LogicalKeyboardKey.arrowDown): () => _goToPage(1),
+      const SingleActivator(LogicalKeyboardKey.escape): _handleEscape,
+    };
   }
 
   void _showMessage(String message) {
@@ -124,7 +187,8 @@ class _ViewerScreenState extends State<ViewerScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Delete Screenshot?'),
-        content: const Text('This will permanently delete the screenshot from your device.'),
+        content: const Text(
+            'This will permanently delete the screenshot from your device.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -157,112 +221,128 @@ class _ViewerScreenState extends State<ViewerScreen> {
   Widget build(BuildContext context) {
     final item = _currentItem;
 
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
-        children: [
-          // Full-screen image with pinch-to-zoom
-          PageView.builder(
-            controller: _pageController,
-            onPageChanged: _onPageChanged,
-            itemCount: widget.items.length,
-            itemBuilder: (context, index) {
-              final currentItem = widget.items[index];
-              return _buildImageViewer(currentItem);
-            },
-          ),
-
-          // Top app bar with category/app badge
-          SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.all(8),
-              child: Row(
-                children: [
-                  IconButton(
-                    onPressed: () => Navigator.pop(context),
-                    icon: const Icon(Icons.close, color: Colors.white),
-                    style: IconButton.styleFrom(
-                      backgroundColor: Colors.black.withOpacity(0.5),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  // Category & source app badge
-                  CategoryAppBadge(
-                    smartCategory: item.smartCategory,
-                    sourceApp: item.sourceApp,
-                  ),
-                  const Spacer(),
-                  Text(
-                    '${_currentIndex + 1} / ${widget.items.length}',
-                    style: const TextStyle(color: Colors.white),
-                  ),
-                  const Spacer(),
-                  const SizedBox(width: 48), // balance
-                ],
+    return CallbackShortcuts(
+      bindings: _shortcutBindings(),
+      child: Focus(
+        key: const Key('viewer-shortcut-focus'),
+        focusNode: _shortcutFocusNode,
+        autofocus: true,
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          body: Stack(
+            children: [
+              // Full-screen image with pinch-to-zoom
+              PageView.builder(
+                controller: _pageController,
+                onPageChanged: _onPageChanged,
+                itemCount: widget.items.length,
+                itemBuilder: (context, index) {
+                  final currentItem = widget.items[index];
+                  return _buildImageViewer(currentItem);
+                },
               ),
-            ),
-          ),
 
-          // Bottom action bar
-          SafeArea(
-            child: Align(
-              alignment: Alignment.bottomCenter,
-              child: Container(
-                margin: const EdgeInsets.all(16),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                decoration: BoxDecoration(
-                  color: Colors.black.withOpacity(0.7),
-                  borderRadius: BorderRadius.circular(28),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _ActionButton(
-                      icon: Icons.content_copy,
-                      label: 'Copy Text',
-                      onPressed: _copyText,
-                    ),
-                    if (item.detectedUrls.isNotEmpty)
-                      _ActionButton(
-                        icon: Icons.open_in_new,
-                        label: 'Open Link',
-                        onPressed: _openLink,
+              // Top app bar with category/app badge
+              SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: Row(
+                    children: [
+                      IconButton(
+                        onPressed: () => Navigator.pop(context),
+                        icon: const Icon(Icons.close, color: Colors.white),
+                        style: IconButton.styleFrom(
+                          backgroundColor: Colors.black.withOpacity(0.5),
+                        ),
                       ),
-                    _ActionButton(
-                      icon: Icons.share,
-                      label: 'Share',
-                      onPressed: _shareScreenshot,
-                    ),
-                    _ActionButton(
-                      icon: Icons.delete,
-                      label: 'Delete',
-                      onPressed: _deleteScreenshot,
-                      isDestructive: true,
-                    ),
-                  ],
+                      const SizedBox(width: 8),
+                      // Category & source app badge
+                      CategoryAppBadge(
+                        smartCategory: item.smartCategory,
+                        sourceApp: item.sourceApp,
+                      ),
+                      const Spacer(),
+                      Text(
+                        '${_currentIndex + 1} / ${widget.items.length}',
+                        style: const TextStyle(color: Colors.white),
+                      ),
+                      const Spacer(),
+                      const SizedBox(width: 48), // balance
+                    ],
+                  ),
                 ),
               ),
+
+              // Bottom action bar
+              SafeArea(
+                child: Align(
+                  alignment: Alignment.bottomCenter,
+                  child: Container(
+                    margin: const EdgeInsets.all(16),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withOpacity(0.7),
+                      borderRadius: BorderRadius.circular(28),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _ActionButton(
+                          icon: Icons.image,
+                          label: 'Copy Image',
+                          onPressed: _copyImage,
+                        ),
+                        _ActionButton(
+                          icon: Icons.content_copy,
+                          label: 'Copy Text',
+                          onPressed: _copyText,
+                        ),
+                        if (item.detectedUrls.isNotEmpty)
+                          _ActionButton(
+                            icon: Icons.open_in_new,
+                            label: 'Open Link',
+                            onPressed: _openLink,
+                          ),
+                        _ActionButton(
+                          icon: Icons.share,
+                          label: 'Share',
+                          onPressed: _shareScreenshot,
+                        ),
+                        _ActionButton(
+                          icon: Icons.delete,
+                          label: 'Delete',
+                          onPressed: _deleteScreenshot,
+                          isDestructive: true,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+
+              // Expandable details sheet (OCR text + Tags & Notes)
+              if (_showDetailsSheet) _buildDetailsSheet(),
+            ],
+          ),
+          floatingActionButton: FloatingActionButton(
+            onPressed: () =>
+                setState(() => _showDetailsSheet = !_showDetailsSheet),
+            backgroundColor: Colors.black.withOpacity(0.7),
+            child: Icon(
+              _showDetailsSheet
+                  ? Icons.keyboard_arrow_down
+                  : Icons.keyboard_arrow_up,
+              color: Colors.white,
             ),
           ),
-
-          // Expandable details sheet (OCR text + Tags & Notes)
-          if (_showDetailsSheet)
-            _buildDetailsSheet(),
-        ],
-      ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: () => setState(() => _showDetailsSheet = !_showDetailsSheet),
-        backgroundColor: Colors.black.withOpacity(0.7),
-        child: Icon(
-          _showDetailsSheet ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_up,
-          color: Colors.white,
         ),
       ),
     );
   }
 
   Widget _buildImageViewer(ScreenshotItem item) {
-    return InteractiveViewer(
+    final viewer = InteractiveViewer(
       minScale: 1,
       maxScale: 5,
       child: Center(
@@ -271,6 +351,16 @@ class _ViewerScreenState extends State<ViewerScreen> {
           fit: BoxFit.contain,
         ),
       ),
+    );
+
+    return ScreenshotDragWrapper(
+      assetId: item.assetId,
+      filePath: item.filePath,
+      loadBytes: () => context
+          .read<ScreenshotProvider>()
+          .storage
+          .loadFileBytes(item.assetId),
+      child: viewer,
     );
   }
 
@@ -325,7 +415,8 @@ class _DetailsTabs extends StatefulWidget {
   State<_DetailsTabs> createState() => _DetailsTabsState();
 }
 
-class _DetailsTabsState extends State<_DetailsTabs> with SingleTickerProviderStateMixin {
+class _DetailsTabsState extends State<_DetailsTabs>
+    with SingleTickerProviderStateMixin {
   late TabController _tabController;
 
   @override
@@ -352,8 +443,8 @@ class _DetailsTabsState extends State<_DetailsTabs> with SingleTickerProviderSta
             Tab(text: 'Tags & Note'),
           ],
           labelStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
-            fontWeight: FontWeight.w600,
-          ),
+                fontWeight: FontWeight.w600,
+              ),
         ),
         // Tab views
         Expanded(
@@ -459,7 +550,8 @@ class _ActionButton extends StatelessWidget {
   Widget build(BuildContext context) {
     return TextButton.icon(
       onPressed: onPressed,
-      icon: Icon(icon, color: isDestructive ? Colors.red : Colors.white, size: 20),
+      icon: Icon(icon,
+          color: isDestructive ? Colors.red : Colors.white, size: 20),
       label: Text(
         label,
         style: TextStyle(

@@ -1,18 +1,25 @@
 // ChangeNotifier holding grid items, search query, smart filter, indexing progress.
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:snap_index/data/database_service.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/smart_filter.dart';
+import 'package:snap_index/services/desktop/watched_folders_service.dart';
 import 'package:snap_index/services/indexing_service.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 import 'package:snap_index/services/storage/storage_factory.dart';
+import 'package:snap_index/services/storage/windows_folder_adapter.dart';
 
 class ScreenshotProvider extends ChangeNotifier {
-  ScreenshotProvider({ScreenshotStorage? storage})
-      : _storage = storage ?? createScreenshotStorage() {
+  ScreenshotProvider({
+    ScreenshotStorage? storage,
+    WatchedFoldersService? watchedFoldersService,
+  })  : _storage = storage ?? createScreenshotStorage(),
+        _watchedFoldersService =
+            watchedFoldersService ?? WatchedFoldersService() {
     _indexing = IndexingService(_storage);
     // Windows folder watcher events (debounced by the adapter) trigger a
     // re-index so newly saved screenshots appear without a manual refresh.
@@ -25,8 +32,10 @@ class ScreenshotProvider extends ChangeNotifier {
 
   DatabaseService _db = DatabaseService.instance;
   final ScreenshotStorage _storage;
+  final WatchedFoldersService _watchedFoldersService;
   late final IndexingService _indexing;
   StreamSubscription<void>? _storageSubscription;
+  List<String> _watchedFolders = const [];
 
   /// Inject a database service for testing (replaces the singleton).
   void useDatabaseForTesting(DatabaseService db) {
@@ -61,6 +70,9 @@ class ScreenshotProvider extends ChangeNotifier {
 
   /// Platform storage used by tiles/viewer for thumbnails, files, and deletes.
   ScreenshotStorage get storage => _storage;
+
+  /// Extra Windows folders persisted beyond Pictures\Screenshots.
+  List<String> get watchedFolders => List.unmodifiable(_watchedFolders);
 
   /// Show indexing progress banner
   bool get showIndexingBanner => _isIndexing && _indexingTotal > 0;
@@ -126,6 +138,9 @@ class ScreenshotProvider extends ChangeNotifier {
     try {
       _indexing.setProgressCallback(_onIndexingProgress);
       await _db.init();
+      if (Platform.isWindows) {
+        await loadWatchedFolders();
+      }
       await _loadItems();
       await _loadSidebarCounts();
       _isInitialized = true;
@@ -306,6 +321,36 @@ class ScreenshotProvider extends ChangeNotifier {
   /// Refresh all data (pull-to-refresh)
   Future<void> refresh() async {
     await runIndexing();
+  }
+
+  /// Loads the persisted extra-folder list and applies it to the adapter.
+  Future<void> loadWatchedFolders() async {
+    _watchedFolders = await _watchedFoldersService.load();
+    await _applyWatchedFolders();
+    if (!_disposed) notifyListeners();
+  }
+
+  /// Adds a folder chosen via file_selector and persists it locally.
+  Future<void> addWatchedFolder(String folder) async {
+    _watchedFolders = await _watchedFoldersService.add(folder);
+    await _applyWatchedFolders();
+    if (!_disposed) notifyListeners();
+    unawaited(runIndexing());
+  }
+
+  /// Removes an extra folder and persists the updated list.
+  Future<void> removeWatchedFolder(String folder) async {
+    _watchedFolders = await _watchedFoldersService.remove(folder);
+    await _applyWatchedFolders();
+    if (!_disposed) notifyListeners();
+    unawaited(runIndexing());
+  }
+
+  Future<void> _applyWatchedFolders() async {
+    final storage = _storage;
+    if (storage is WindowsFolderAdapter) {
+      await storage.setExtraFolders(_watchedFolders);
+    }
   }
 
   @override

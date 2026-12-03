@@ -6,7 +6,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:snap_index/core/constants.dart';
+import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/smart_filter.dart';
+import 'package:snap_index/services/desktop/clipboard_service.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
 import 'package:snap_index/ui/screens/sync_screen.dart';
@@ -17,7 +19,10 @@ import 'package:snap_index/ui/widgets/screenshot_tile.dart';
 import 'package:snap_index/ui/widgets/smart_sidebar.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  const HomeScreen({super.key, this.clipboardService});
+
+  /// Injectable desktop image clipboard used by Ctrl+C and hover actions.
+  final ClipboardService? clipboardService;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -26,7 +31,10 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   final _searchController = TextEditingController();
+  final _searchFocusNode = FocusNode();
+  final _shortcutFocusNode = FocusNode(debugLabel: 'home-shortcuts');
   Timer? _debounceTimer;
+  late final ClipboardService _clipboard;
 
   StoragePermissionStatus? _permissionState;
   bool _permissionLoading = true;
@@ -36,8 +44,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _gridColumns = 2;
   bool _columnsInitialized = false;
 
+  /// Raw pointer tracking for two-finger pinch detection. A Listener does not
+  /// enter the gesture arena, so GridView scrolling and drawer swipes keep
+  /// working on real Android devices while pinch still changes density.
+  final Map<int, Offset> _activePointers = <int, Offset>{};
+  double? _pinchStartDistance;
+
   /// Ensures a single pinch only advances one column step.
   bool _steppedThisPinch = false;
+
+  /// Remembers that a multi-touch gesture happened so its trailing drag-end
+  /// event can never open the Smart Folders drawer.
+  bool _multiPointerGesture = false;
+
+  /// Index of the screenshot that keyboard navigation currently targets.
+  int _focusedIndex = 0;
 
   /// Set from the actual layout constraints during build.
   bool _layoutIsWide = false;
@@ -52,8 +73,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _clipboard = widget.clipboardService ?? DesktopClipboardService();
+    // Rebuild the shortcut map when the search field gains/loses focus so
+    // Delete/Arrow keys stay available to text editing while typing.
+    _searchFocusNode.addListener(_onSearchFocusChanged);
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _initialize());
+  }
+
+  void _onSearchFocusChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
@@ -69,6 +98,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _debounceTimer?.cancel();
+    _searchFocusNode
+      ..removeListener(_onSearchFocusChanged)
+      ..dispose();
+    _shortcutFocusNode.dispose();
     _searchController.dispose();
     super.dispose();
   }
@@ -171,7 +204,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   /// Left-to-right swipe opens Smart Folders on compact screens. A 64px edge
   /// drag area keeps this from fighting Android's system back gesture.
   void _handleDrawerSwipe(DragEndDetails details) {
-    if (_isWide) return;
+    if (_isWide || _multiPointerGesture || _activePointers.length >= 2) return;
     final velocity = details.primaryVelocity ?? 0;
     if (velocity <= 300) return;
     final scaffold = _scaffoldKey.currentState;
@@ -180,25 +213,48 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  void _handleScaleStart(ScaleStartDetails details) {
-    if (details.pointerCount >= 2) {
+  double? _currentPinchDistance() {
+    if (_activePointers.length != 2) return null;
+    final points = _activePointers.values.toList(growable: false);
+    return (points[0] - points[1]).distance;
+  }
+
+  void _handlePointerDown(PointerDownEvent event) {
+    if (_activePointers.isEmpty) {
+      _multiPointerGesture = false;
+    }
+    _activePointers[event.pointer] = event.position;
+    if (_activePointers.length == 2) {
+      _pinchStartDistance = _currentPinchDistance();
       _steppedThisPinch = false;
+      _multiPointerGesture = true;
+    } else if (_activePointers.length > 2) {
+      _pinchStartDistance = null;
     }
   }
 
-  /// Pinch in to fit more columns, pinch out to show fewer. Only responds to
-  /// two-finger gestures so normal scrolling and drawer swipes keep working.
-  void _handleScaleUpdate(ScaleUpdateDetails details) {
-    if (details.pointerCount < 2 || _steppedThisPinch) return;
-
-    int? next;
-    if (details.scale < 0.80) {
-      next = (_gridColumns + 1).clamp(_minColumns, _maxColumns);
-    } else if (details.scale > 1.25) {
-      next = (_gridColumns - 1).clamp(_minColumns, _maxColumns);
+  void _handlePointerMove(PointerMoveEvent event) {
+    if (!_activePointers.containsKey(event.pointer)) return;
+    _activePointers[event.pointer] = event.position;
+    if (_activePointers.length != 2 ||
+        _pinchStartDistance == null ||
+        _steppedThisPinch) {
+      return;
     }
 
+    final current = _currentPinchDistance();
+    final start = _pinchStartDistance;
+    if (current == null || start == null || start <= 0) return;
+    final scale = current / start;
+
+    int? next;
+    if (scale < 0.80) {
+      next = (_gridColumns + 1).clamp(_minColumns, _maxColumns);
+    } else if (scale > 1.25) {
+      next = (_gridColumns - 1).clamp(_minColumns, _maxColumns);
+    }
     if (next == null) return;
+
     _steppedThisPinch = true;
     if (next == _gridColumns) return;
 
@@ -206,8 +262,159 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     setState(() => _gridColumns = next!);
   }
 
-  void _handleScaleEnd(ScaleEndDetails details) {
-    _steppedThisPinch = false;
+  void _handlePointerEnd(PointerEvent event) {
+    _activePointers.remove(event.pointer);
+    if (_activePointers.length < 2) {
+      _pinchStartDistance = null;
+      _steppedThisPinch = false;
+    } else if (_activePointers.length == 2) {
+      // A third finger lifted: rebaseline so the remaining pair stays stable.
+      _pinchStartDistance = _currentPinchDistance();
+      _steppedThisPinch = false;
+    }
+  }
+
+  void _focusSearch() {
+    _searchFocusNode.requestFocus();
+    final text = _searchController.text;
+    _searchController.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: text.length,
+    );
+  }
+
+  void _handleEscape() {
+    if (_searchController.text.isNotEmpty ||
+        context.read<ScreenshotProvider>().searchQuery.isNotEmpty) {
+      _clearSearch();
+    }
+    _searchFocusNode.unfocus();
+  }
+
+  int get _effectiveColumns => _isWide ? _wideColumns : _compactColumns;
+
+  void _moveFocus(ScreenshotProvider provider, int delta) {
+    if (provider.items.isEmpty) return;
+    final next = (_focusedIndex + delta).clamp(0, provider.items.length - 1);
+    if (next == _focusedIndex) return;
+    setState(() => _focusedIndex = next);
+  }
+
+  void _openFocused(ScreenshotProvider provider) {
+    if (provider.items.isEmpty) return;
+    final index = _focusedIndex.clamp(0, provider.items.length - 1);
+    _openViewer(provider, index);
+  }
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _copyImage(
+    ScreenshotProvider provider,
+    ScreenshotItem item,
+  ) async {
+    final bytes = await provider.storage.loadFileBytes(item.assetId);
+    if (bytes == null || bytes.isEmpty) {
+      _showMessage('Screenshot image is unavailable.');
+      return;
+    }
+    final copied = await _clipboard.copyImage(
+      bytes,
+      mimeType: imageMimeTypeForBytes(bytes),
+    );
+    _showMessage(
+      copied
+          ? 'Screenshot image copied to clipboard'
+          : 'Image clipboard is available on Windows desktop.',
+    );
+  }
+
+  Future<void> _copyFocusedImage(ScreenshotProvider provider) async {
+    if (provider.items.isEmpty) return;
+    final index = _focusedIndex.clamp(0, provider.items.length - 1);
+    await _copyImage(provider, provider.items[index]);
+  }
+
+  Future<void> _confirmDelete(
+    ScreenshotProvider provider,
+    ScreenshotItem item,
+  ) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        key: const Key('delete-screenshot-dialog'),
+        title: const Text('Delete Screenshot?'),
+        content: const Text(
+          'This will permanently delete the screenshot from your device.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const Key('confirm-delete-screenshot'),
+            onPressed: () => Navigator.pop(context, true),
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+            ),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    final deleted = await provider.deleteScreenshot(item.assetId);
+    if (!mounted) return;
+    if (deleted) {
+      if (_focusedIndex >= provider.items.length && _focusedIndex > 0) {
+        setState(() => _focusedIndex = provider.items.length - 1);
+      }
+      _showMessage('Screenshot deleted.');
+    } else {
+      _showMessage(provider.errorMessage ?? 'Failed to delete screenshot.');
+    }
+  }
+
+  Map<ShortcutActivator, VoidCallback> _shortcutBindings(
+    ScreenshotProvider provider,
+  ) {
+    if (_searchFocusNode.hasFocus) {
+      // Let the text field own editing keys; only app-level shortcuts remain.
+      return {
+        const SingleActivator(LogicalKeyboardKey.keyF, control: true):
+            _focusSearch,
+        const SingleActivator(LogicalKeyboardKey.escape): _handleEscape,
+      };
+    }
+    return {
+      const SingleActivator(LogicalKeyboardKey.keyF, control: true):
+          _focusSearch,
+      const SingleActivator(LogicalKeyboardKey.keyC, control: true): () {
+        unawaited(_copyFocusedImage(provider));
+      },
+      const SingleActivator(LogicalKeyboardKey.delete): () {
+        if (provider.items.isEmpty) return;
+        final index = _focusedIndex.clamp(0, provider.items.length - 1);
+        unawaited(_confirmDelete(provider, provider.items[index]));
+      },
+      const SingleActivator(LogicalKeyboardKey.arrowLeft): () =>
+          _moveFocus(provider, -1),
+      const SingleActivator(LogicalKeyboardKey.arrowRight): () =>
+          _moveFocus(provider, 1),
+      const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
+          _moveFocus(provider, -_effectiveColumns),
+      const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
+          _moveFocus(provider, _effectiveColumns),
+      const SingleActivator(LogicalKeyboardKey.enter): () =>
+          _openFocused(provider),
+      const SingleActivator(LogicalKeyboardKey.escape): _handleEscape,
+    };
   }
 
   @override
@@ -220,18 +427,31 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       drawerEdgeDragWidth: isCompact ? 64 : null,
       body: Consumer<ScreenshotProvider>(
         builder: (context, provider, _) {
-          return GestureDetector(
-            key: const Key('gallery-pinch-detector'),
-            behavior: HitTestBehavior.translucent,
-            onHorizontalDragEnd: isCompact ? _handleDrawerSwipe : null,
-            onScaleStart: _handleScaleStart,
-            onScaleUpdate: _handleScaleUpdate,
-            onScaleEnd: _handleScaleEnd,
-            child: Column(
-              children: [
-                if (provider.errorMessage != null) _buildErrorBanner(provider),
-                Expanded(child: _buildBody(provider)),
-              ],
+          return CallbackShortcuts(
+            bindings: _shortcutBindings(provider),
+            child: Focus(
+              key: const Key('home-shortcut-focus'),
+              focusNode: _shortcutFocusNode,
+              autofocus: true,
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onHorizontalDragEnd: isCompact ? _handleDrawerSwipe : null,
+                child: Listener(
+                  key: const Key('gallery-pinch-detector'),
+                  behavior: HitTestBehavior.translucent,
+                  onPointerDown: _handlePointerDown,
+                  onPointerMove: _handlePointerMove,
+                  onPointerUp: _handlePointerEnd,
+                  onPointerCancel: _handlePointerEnd,
+                  child: Column(
+                    children: [
+                      if (provider.errorMessage != null)
+                        _buildErrorBanner(provider),
+                      Expanded(child: _buildBody(provider)),
+                    ],
+                  ),
+                ),
+              ),
             ),
           );
         },
@@ -286,79 +506,90 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 // Keep a few extra rows alive so filter changes and tests
                 // see the full first page even when tiles are tall.
                 cacheExtent: 1200,
-              slivers: [
-                // Pinned search bar
-                SliverAppBar(
-                  pinned: true,
-                  floating: true,
-                  snap: true,
-                  automaticallyImplyLeading: false,
-                  title: const Text('SnapSort'),
-                  actions: [
-                    IconButton(
-                      icon: const Icon(Icons.sync_alt),
-                      tooltip: 'Sync Devices',
-                      onPressed: _openSync,
+                slivers: [
+                  // Pinned search bar
+                  SliverAppBar(
+                    pinned: true,
+                    floating: true,
+                    snap: true,
+                    automaticallyImplyLeading: false,
+                    title: const Text('SnapSort'),
+                    actions: [
+                      IconButton(
+                        icon: const Icon(Icons.sync_alt),
+                        tooltip: 'Sync Devices',
+                        onPressed: _openSync,
+                      ),
+                    ],
+                    bottom: PreferredSize(
+                      preferredSize: const Size.fromHeight(120),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                            child: _buildSearchBar(provider),
+                          ),
+                          _buildQuickFilterChips(provider),
+                        ],
+                      ),
                     ),
-                  ],
-                  bottom: PreferredSize(
-                    preferredSize: const Size.fromHeight(120),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                          child: _buildSearchBar(provider),
+                  ),
+
+                  // Active filter chips directly under the search/filter bar.
+                  if (provider.smartFilter.hasActiveFilters)
+                    SliverToBoxAdapter(
+                        child: _buildActiveFilterChips(provider)),
+
+                  // Indexing progress banner
+                  if (provider.showIndexingBanner)
+                    SliverToBoxAdapter(child: _buildIndexingBanner(provider)),
+
+                  // Grid or empty state
+                  if (provider.items.isEmpty)
+                    SliverFillRemaining(
+                      hasScrollBody: false,
+                      child: _buildEmptyState(provider),
+                    )
+                  else
+                    SliverPadding(
+                      padding: const EdgeInsets.all(12),
+                      sliver: SliverGrid(
+                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: _wideColumns,
+                          crossAxisSpacing: 12,
+                          mainAxisSpacing: 12,
+                          childAspectRatio: 0.85,
                         ),
-                        _buildQuickFilterChips(provider),
-                      ],
-                    ),
-                  ),
-                ),
-
-                // Active filter chips directly under the search/filter bar.
-                if (provider.smartFilter.hasActiveFilters)
-                  SliverToBoxAdapter(child: _buildActiveFilterChips(provider)),
-
-                // Indexing progress banner
-                if (provider.showIndexingBanner)
-                  SliverToBoxAdapter(child: _buildIndexingBanner(provider)),
-
-                // Grid or empty state
-                if (provider.items.isEmpty)
-                  SliverFillRemaining(
-                    hasScrollBody: false,
-                    child: _buildEmptyState(provider),
-                  )
-                else
-                  SliverPadding(
-                    padding: const EdgeInsets.all(12),
-                    sliver: SliverGrid(
-                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: _wideColumns,
-                        crossAxisSpacing: 12,
-                        mainAxisSpacing: 12,
-                        childAspectRatio: 0.85,
-                      ),
-                      delegate: SliverChildBuilderDelegate(
-                        (context, index) {
-                          final item = provider.items[index];
-                          return ScreenshotTile(
-                            item: item,
-                            hasLinks: item.hasLinks,
-                            onTap: () => _openViewer(provider, index),
-                          );
-                        },
-                        childCount: provider.items.length,
+                        delegate: SliverChildBuilderDelegate(
+                          (context, index) {
+                            final item = provider.items[index];
+                            return ScreenshotTile(
+                              key: ValueKey('screenshot-tile-$index'),
+                              item: item,
+                              hasLinks: item.hasLinks,
+                              focused: index ==
+                                  _focusedIndex.clamp(
+                                      0, provider.items.length - 1),
+                              showHoverActions: _layoutIsWide,
+                              onCopy: () => _copyImage(provider, item),
+                              onDelete: () => _confirmDelete(provider, item),
+                              onTap: () {
+                                setState(() => _focusedIndex = index);
+                                _openViewer(provider, index);
+                              },
+                            );
+                          },
+                          childCount: provider.items.length,
+                        ),
                       ),
                     ),
+                  const SliverToBoxAdapter(
+                    child: SizedBox(height: 24),
                   ),
-                const SliverToBoxAdapter(
-                  child: SizedBox(height: 24),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
           ),
         ),
       ],
@@ -375,85 +606,96 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         child: CustomScrollView(
           physics: const AlwaysScrollableScrollPhysics(),
           cacheExtent: 1200,
-        slivers: [
-          // Pinned app bar with branding + search
-          SliverAppBar(
-            pinned: true,
-            floating: true,
-            snap: true,
-            title: const Text('SnapSort'),
-            leading: const SmartFoldersDrawerButton(),
-            actions: [
-              IconButton(
-                icon: const Icon(Icons.sync_alt),
-                tooltip: 'Sync Devices',
-                onPressed: _openSync,
+          slivers: [
+            // Pinned app bar with branding + search
+            SliverAppBar(
+              pinned: true,
+              floating: true,
+              snap: true,
+              title: const Text('SnapSort'),
+              leading: const SmartFoldersDrawerButton(),
+              actions: [
+                IconButton(
+                  icon: const Icon(Icons.sync_alt),
+                  tooltip: 'Sync Devices',
+                  onPressed: _openSync,
+                ),
+              ],
+              bottom: PreferredSize(
+                preferredSize: const Size.fromHeight(120),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                      child: _buildSearchBar(provider),
+                    ),
+                    _buildQuickFilterChips(provider),
+                  ],
+                ),
               ),
-            ],
-            bottom: PreferredSize(
-              preferredSize: const Size.fromHeight(120),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                    child: _buildSearchBar(provider),
+            ),
+
+            // Active filter chips directly under the search/filter bar.
+            if (provider.smartFilter.hasActiveFilters)
+              SliverToBoxAdapter(child: _buildActiveFilterChips(provider)),
+
+            // Indexing progress banner
+            if (provider.showIndexingBanner)
+              SliverToBoxAdapter(child: _buildIndexingBanner(provider)),
+
+            // Grid or empty state
+            if (provider.items.isEmpty)
+              SliverFillRemaining(
+                hasScrollBody: false,
+                child: _buildEmptyState(provider),
+              )
+            else
+              SliverPadding(
+                padding: const EdgeInsets.all(12),
+                sliver: SliverGrid(
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: _compactColumns,
+                    crossAxisSpacing: 8,
+                    mainAxisSpacing: 8,
+                    childAspectRatio: 0.85,
                   ),
-                  _buildQuickFilterChips(provider),
-                ],
-              ),
-            ),
-          ),
-
-          // Active filter chips directly under the search/filter bar.
-          if (provider.smartFilter.hasActiveFilters)
-            SliverToBoxAdapter(child: _buildActiveFilterChips(provider)),
-
-          // Indexing progress banner
-          if (provider.showIndexingBanner)
-            SliverToBoxAdapter(child: _buildIndexingBanner(provider)),
-
-          // Grid or empty state
-          if (provider.items.isEmpty)
-            SliverFillRemaining(
-              hasScrollBody: false,
-              child: _buildEmptyState(provider),
-            )
-          else
-            SliverPadding(
-              padding: const EdgeInsets.all(12),
-              sliver: SliverGrid(
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: _compactColumns,
-                  crossAxisSpacing: 8,
-                  mainAxisSpacing: 8,
-                  childAspectRatio: 0.85,
-                ),
-                delegate: SliverChildBuilderDelegate(
-                  (context, index) {
-                    final item = provider.items[index];
-                    return ScreenshotTile(
-                      item: item,
-                      hasLinks: item.hasLinks,
-                      onTap: () => _openViewer(provider, index),
-                    );
-                  },
-                  childCount: provider.items.length,
+                  delegate: SliverChildBuilderDelegate(
+                    (context, index) {
+                      final item = provider.items[index];
+                      return ScreenshotTile(
+                        key: ValueKey('screenshot-tile-$index'),
+                        item: item,
+                        hasLinks: item.hasLinks,
+                        focused: index ==
+                            _focusedIndex.clamp(0, provider.items.length - 1),
+                        showHoverActions: _layoutIsWide,
+                        onCopy: () => _copyImage(provider, item),
+                        onDelete: () => _confirmDelete(provider, item),
+                        onTap: () {
+                          setState(() => _focusedIndex = index);
+                          _openViewer(provider, index);
+                        },
+                      );
+                    },
+                    childCount: provider.items.length,
+                  ),
                 ),
               ),
-            ),
             const SliverToBoxAdapter(
               child: SizedBox(height: 24),
             ),
-        ],
-      ),
+          ],
+        ),
       ),
     );
   }
 
   Widget _buildSearchBar(ScreenshotProvider provider) {
     return TextField(
+      key: const Key('search-field'),
       controller: _searchController,
+      focusNode: _searchFocusNode,
       decoration: InputDecoration(
         hintText: 'Search screenshots...',
         prefixIcon: const Icon(Icons.search),
@@ -680,6 +922,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         builder: (_) => ViewerScreen(
           initialIndex: index,
           items: provider.items,
+          clipboardService: _clipboard,
         ),
       ),
     );
