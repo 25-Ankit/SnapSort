@@ -1,13 +1,9 @@
-# SnapSort — Offline Screenshot Search &amp; Organizer
-
 <p align="center">
-  <img src="docs/assets/banner.png" alt="SnapSort banner" width="100%" max-width="1024">
+  <img src="docs/assets/banner.png" width="560" alt="SnapSort" />
 </p>
 
 <p align="center">
-  <a href="#-download">
-    <img src="docs/assets/btn-download.svg" alt="Download SnapSort">
-  </a>
+  <a href="#download"><img src="docs/assets/btn-download.svg" alt="Download SnapSort" /></a>
 </p>
 
 ---
@@ -30,6 +26,8 @@
 - **Two-way offline QR sync** — generate a QR code on one device, scan on the other; transfer over Wi-Fi Direct/hotspot + Windows drag-and-drop.
 
 ---
+
+<a id="download"></a>
 
 ## 📦 Download
 

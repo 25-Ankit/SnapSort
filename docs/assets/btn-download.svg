@@ -1,11 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="280" height="56" viewBox="0 0 280 56">
+<svg xmlns="http://www.w3.org/2000/svg" width="270" height="44" viewBox="0 0 270 44">
   <defs>
     <linearGradient id="grad" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#34D399"/>
       <stop offset="100%" stop-color="#0D9488"/>
     </linearGradient>
   </defs>
-  <rect width="280" height="56" rx="28" fill="url(#grad)"/>
-  <text x="140" y="36" font-family="system-ui, -apple-system, sans-serif" font-size="16" font-weight="600" fill="white" text-anchor="middle" dominant-baseline="middle">Download SnapSort</text>
+  <a href="#download" target="_blank" rel="noopener">
+    <rect width="270" height="44" rx="22" fill="url(#grad)"/>
+    <g transform="translate(20, 22)">
+      <!-- Download icon -->
+      <path d="M0 0 L6 0 L6 10 L10 10 L10 14 L-2 14 L-2 10 L2 10 L2 0 Z" fill="white"/>
+      <text x="22" y="0" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="600" fill="white" dominant-baseline="central">Download SnapSort</text>
+    </g>
+  </a>
 </svg>

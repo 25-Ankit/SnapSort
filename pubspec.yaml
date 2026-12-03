@@ -71,5 +71,8 @@ flutter_launcher_icons:
     image_path: "assets/icon/app_icon.png"
     icon_size: 256
 
+dependency_overrides:
+  irondash_engine_context: 0.5.4
+
 flutter:
   uses-material-design: true
