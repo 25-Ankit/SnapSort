@@ -4,11 +4,16 @@
 #include <flutter/standard_method_codec.h>
 
 #include <windows.h>
+
+// C++/WinRT projection headers
+#include <winrt/base.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Globalization.h>
 #include <winrt/Windows.Graphics.Imaging.h>
 #include <winrt/Windows.Media.Ocr.h>
 #include <winrt/Windows.Storage.h>
 #include <winrt/Windows.Storage.Streams.h>
-#include <winrt/base.h>
 
 #include <exception>
 #include <string>
@@ -64,23 +69,34 @@ std::string ExtractPath(
 // Blocking WinRT OCR. Runs on a worker thread so the Flutter platform thread
 // stays responsive while Windows recognizes the image.
 std::string RecognizeText(const std::wstring& path) {
+  using winrt::Windows::Foundation::IAsyncOperation;
   using winrt::Windows::Graphics::Imaging::BitmapAlphaMode;
   using winrt::Windows::Graphics::Imaging::BitmapDecoder;
   using winrt::Windows::Graphics::Imaging::BitmapPixelFormat;
+  using winrt::Windows::Graphics::Imaging::SoftwareBitmap;
   using winrt::Windows::Media::Ocr::OcrEngine;
+  using winrt::Windows::Media::Ocr::OcrResult;
   using winrt::Windows::Storage::FileAccessMode;
   using winrt::Windows::Storage::StorageFile;
+  using winrt::Windows::Storage::Streams::IRandomAccessStream;
 
-  const auto file =
-      StorageFile::GetFileFromPathAsync(winrt::hstring(path)).get();
-  const auto stream = file.OpenAsync(FileAccessMode::Read).get();
-  const auto decoder = BitmapDecoder::CreateAsync(stream).get();
-  const auto bitmap =
-      decoder
-          .GetSoftwareBitmapAsync(BitmapPixelFormat::Bgra8,
-                                  BitmapAlphaMode::Premultiplied)
-          .get();
+  // Get file from path
+  IAsyncOperation<StorageFile> file_op = StorageFile::GetFileFromPathAsync(winrt::hstring(path));
+  const auto file = file_op.get();
 
+  // Open file stream
+  IAsyncOperation<IRandomAccessStream> stream_op = file.OpenAsync(FileAccessMode::Read);
+  const auto stream = stream_op.get();
+
+  // Create bitmap decoder
+  IAsyncOperation<BitmapDecoder> decoder_op = BitmapDecoder::CreateAsync(stream);
+  const auto decoder = decoder_op.get();
+
+  // Get software bitmap
+  IAsyncOperation<SoftwareBitmap> bitmap_op = decoder.GetSoftwareBitmapAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Premultiplied);
+  const auto bitmap = bitmap_op.get();
+
+  // Create OCR engine
   auto engine = OcrEngine::TryCreateFromUserProfileLanguages();
   if (!engine) {
     const auto languages = OcrEngine::AvailableRecognizerLanguages();
@@ -92,8 +108,11 @@ std::string RecognizeText(const std::wstring& path) {
     throw winrt::hresult_error(E_FAIL, L"No OCR language pack is installed.");
   }
 
-  const auto ocr_result = engine.RecognizeAsync(bitmap).get();
+  // Recognize text
+  IAsyncOperation<OcrResult> recognize_op = engine.RecognizeAsync(bitmap);
+  const auto ocr_result = recognize_op.get();
 
+  // Extract text from lines
   std::string text;
   for (const auto& line : ocr_result.Lines()) {
     if (!text.empty()) text.push_back('\n');
@@ -144,13 +163,34 @@ void WinrtOcrPlugin::HandleMethodCall(
   // Detach so OCR never blocks the platform thread. The method result owns the
   // messenger reply callback and can be completed from a worker thread.
   std::thread([wide_path, result = std::move(result)]() mutable {
+    // RAII guard: uninit_apartment() only if init_apartment() succeeded.
+    struct ApartmentGuard {
+      bool initialized = false;
+      ~ApartmentGuard() { if (initialized) winrt::uninit_apartment(); }
+    } guard;
+
     try {
+      // Initialize COM apartment for this thread.
+      // If COM is already initialized with a different concurrency model,
+      // init_apartment throws hresult_error with code RPC_E_CHANGED_MODE.
       winrt::init_apartment(winrt::apartment_type::multi_threaded);
+      guard.initialized = true;
+
       const std::string text = RecognizeText(wide_path);
-      winrt::uninit_apartment();
       result->Success(flutter::EncodableValue(text));
     } catch (const winrt::hresult_error& error) {
-      result->Error("winrt_ocr_error", winrt::to_string(error.message()));
+      // RPC_E_CHANGED_MODE (0x80010106) means COM was already initialized on this
+      // thread with a different concurrency model. Retry without re-initializing.
+      if (error.code() == RPC_E_CHANGED_MODE) {
+        try {
+          const std::string text = RecognizeText(wide_path);
+          result->Success(flutter::EncodableValue(text));
+        } catch (const std::exception& retry_error) {
+          result->Error("ocr_error", retry_error.what());
+        }
+      } else {
+        result->Error("winrt_ocr_error", winrt::to_string(error.message()));
+      }
     } catch (const std::exception& error) {
       result->Error("ocr_error", error.what());
     } catch (...) {
