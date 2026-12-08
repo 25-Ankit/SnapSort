@@ -5,10 +5,11 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:snap_index/core/theme.dart';
+import 'package:snap_index/state/media_provider.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
 import 'package:snap_index/state/settings_provider.dart';
 import 'package:snap_index/state/sync_provider.dart';
-import 'package:snap_index/ui/screens/home_screen.dart';
+import 'package:snap_index/ui/screens/main_shell.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 Future<void> main() async {
@@ -52,6 +53,7 @@ class SnapSortApp extends StatelessWidget {
             settings: context.read<SettingsProvider>(),
           ),
         ),
+        ChangeNotifierProvider(create: (_) => MediaProvider()),
       ],
       child: Consumer<SettingsProvider>(
         builder: (context, settings, _) {
@@ -61,7 +63,7 @@ class SnapSortApp extends StatelessWidget {
             theme: AppTheme.lightTheme,
             darkTheme: AppTheme.darkTheme,
             themeMode: settings.themeMode,
-            home: const HomeScreen(),
+            home: const MainShell(),
           );
         },
       ),

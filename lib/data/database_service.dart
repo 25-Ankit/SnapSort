@@ -1,6 +1,7 @@
-// SQLite + FTS4 schema v3, migrations, CRUD, and prefix search. FTS4 is bundled
+// SQLite + FTS4 schema v4, migrations, CRUD, and prefix search. FTS4 is bundled
 // with Android's SQLite, so it works on older devices (API 29 / 32-bit) where
-// FTS5 may be unavailable.
+// FTS5 may be unavailable. v4 adds a lightweight `media_items` table for the
+// Photos & Videos tab; those rows are metadata-only and never OCR'd.
 
 import 'dart:async';
 import 'dart:convert';
@@ -9,6 +10,7 @@ import 'package:path/path.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:snap_index/core/constants.dart';
+import 'package:snap_index/data/models/media_item.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 
 /// Source app with its screenshot count (for sidebar badges).
@@ -43,6 +45,7 @@ class DatabaseService {
         // v1 used FTS5, which is not guaranteed on older Android builds.
         if (oldVersion < 2) await migrateV1ToV2(db);
         if (oldVersion < 3) await migrateV2ToV3(db);
+        if (oldVersion < 4) await migrateV3ToV4(db);
       },
       // Intentionally no `PRAGMA journal_mode = WAL`: that statement returns a
       // row, so sqflite on Android requires rawQuery() rather than execute().
@@ -119,6 +122,36 @@ class DatabaseService {
     await db.execute('''
       CREATE INDEX idx_screenshots_source_app ON screenshots(source_app)
     ''');
+
+    await _createMediaTable(db);
+  }
+
+  /// Metadata-only cache for the Photos & Videos tab.
+  static Future<void> _createMediaTable(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE media_items (
+        id TEXT PRIMARY KEY,
+        path TEXT NOT NULL DEFAULT '',
+        media_type TEXT NOT NULL DEFAULT 'image',
+        created_at INTEGER NOT NULL,
+        file_size INTEGER NOT NULL DEFAULT 0,
+        width INTEGER NOT NULL DEFAULT 0,
+        height INTEGER NOT NULL DEFAULT 0,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        camera_model TEXT NOT NULL DEFAULT '',
+        mime_type TEXT NOT NULL DEFAULT '',
+        sha256 TEXT
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX idx_media_created_at ON media_items(created_at DESC)
+    ''');
+    await db.execute('''
+      CREATE INDEX idx_media_type ON media_items(media_type)
+    ''');
+    await db.execute('''
+      CREATE INDEX idx_media_camera ON media_items(camera_model)
+    ''');
   }
 
   /// FTS4 is part of the SQLite build shipped with Android, unlike FTS5.
@@ -190,6 +223,17 @@ class DatabaseService {
       CREATE INDEX IF NOT EXISTS idx_screenshots_source_app
       ON screenshots(source_app)
     ''');
+  }
+
+  /// Adds the v4 metadata-only media table. Existing screenshots and OCR rows
+  /// are untouched, so upgrading installs keep their searchable index.
+  static Future<void> migrateV3ToV4(DatabaseExecutor db) async {
+    final existing = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'media_items'",
+    );
+    if (existing.isEmpty) {
+      await _createMediaTable(db);
+    }
   }
 
   Future<void> close() async {
@@ -373,6 +417,115 @@ class DatabaseService {
     final db = await database;
     final maps = await db.query('screenshots', orderBy: 'created_at DESC');
     return maps.map(ScreenshotItem.fromMap).toList();
+  }
+
+  /// Batch upsert Photos & Videos metadata rows.
+  Future<void> upsertMediaItems(List<MediaItem> items) async {
+    if (items.isEmpty) return;
+    final db = await database;
+    final batch = db.batch();
+    for (final item in items) {
+      batch.insert(
+        'media_items',
+        item.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+    await batch.commit(noResult: true);
+  }
+
+  /// Delete media rows by id (used when files disappear from the device).
+  Future<void> deleteMediaItems(List<String> ids) async {
+    if (ids.isEmpty) return;
+    final db = await database;
+    final placeholders = List.filled(ids.length, '?').join(',');
+    await db.delete(
+      'media_items',
+      where: 'id IN ($placeholders)',
+      whereArgs: ids,
+    );
+  }
+
+  /// Get all media ids currently cached.
+  Future<Set<String>> getAllMediaIds() async {
+    final db = await database;
+    final maps = await db.query('media_items', columns: ['id']);
+    return maps.map((m) => m['id'] as String).toSet();
+  }
+
+  /// Get every cached media row, newest first.
+  Future<List<MediaItem>> getAllMediaItems() async {
+    final db = await database;
+    final maps = await db.query(
+      'media_items',
+      orderBy: 'created_at DESC',
+    );
+    return maps.map(MediaItem.fromMap).toList();
+  }
+
+  /// Query the Photos & Videos grid with lightweight metadata filters.
+  Future<List<MediaItem>> searchMediaItems({
+    bool videosOnly = false,
+    bool highResOnly = false,
+    bool largeFilesOnly = false,
+    String? cameraModel,
+    String? query,
+  }) async {
+    final db = await database;
+    final where = <String>[];
+    final args = <Object?>[];
+
+    if (videosOnly) {
+      where.add('media_type = ?');
+      args.add(MediaType.video.dbValue);
+    }
+    if (highResOnly) {
+      where.add('(width >= ? OR height >= ?)');
+      args
+        ..add(AppConstants.mediaHighResMinWidth)
+        ..add(AppConstants.mediaHighResMinHeight);
+    }
+    if (largeFilesOnly) {
+      where.add('file_size > ?');
+      args.add(AppConstants.mediaLargeFileBytes);
+    }
+    if (cameraModel != null && cameraModel.trim().isNotEmpty) {
+      where.add('camera_model = ?');
+      args.add(cameraModel.trim());
+    }
+    final trimmed = query?.trim() ?? '';
+    if (trimmed.isNotEmpty) {
+      where.add('path LIKE ?');
+      args.add('%$trimmed%');
+    }
+
+    final maps = await db.query(
+      'media_items',
+      where: where.isEmpty ? null : where.join(' AND '),
+      whereArgs: args.isEmpty ? null : args,
+      orderBy: 'created_at DESC',
+    );
+    return maps.map(MediaItem.fromMap).toList();
+  }
+
+  /// Distinct camera models available for the Camera Model filter.
+  Future<List<String>> getMediaCameraModels() async {
+    final db = await database;
+    final maps = await db.rawQuery('''
+      SELECT DISTINCT camera_model
+      FROM media_items
+      WHERE camera_model <> ''
+      ORDER BY camera_model ASC
+    ''');
+    return maps.map((m) => m['camera_model'] as String).toList();
+  }
+
+  /// Count cached media rows.
+  Future<int> getMediaCount() async {
+    final db = await database;
+    final result =
+        await db.rawQuery('SELECT COUNT(*) as count FROM media_items');
+    return Sqflite.firstIntValue(result) ?? 0;
   }
 
   /// Get screenshots filtered by has_links.

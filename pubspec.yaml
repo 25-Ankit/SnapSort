@@ -39,6 +39,11 @@ dependencies:
   # 7.2.0+ reads `flutter.compileSdkVersion` from the plugin Gradle project,
   # which Flutter 3.24.3 does not populate; 7.1.0 is the newest compatible.
   speech_to_text: ">=7.0.0 <7.2.0"
+  # Lightweight local video playback for Photos & Videos. video_player_win
+  # registers the Windows Media Foundation backend; no media_kit/libmpv.
+  # 2.9.5 is the newest video_player line compatible with Flutter 3.24.3.
+  video_player: 2.9.5
+  video_player_win: ^3.3.2
   # Windows desktop power features. Calls are guarded at runtime so Android
   # keeps its existing gallery/ML Kit flow untouched.
   super_clipboard: ^0.8.24

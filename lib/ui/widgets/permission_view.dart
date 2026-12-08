@@ -8,11 +8,17 @@ class PermissionView extends StatelessWidget {
   final VoidCallback onRetry;
   final Future<void> Function()? onOpenSettings;
 
+  /// Optional copy overrides for tabs with different permission scopes.
+  final String? title;
+  final String? message;
+
   const PermissionView({
     super.key,
     required this.state,
     required this.onRetry,
     this.onOpenSettings,
+    this.title,
+    this.message,
   });
 
   @override
@@ -35,7 +41,10 @@ class PermissionView extends StatelessWidget {
             ),
             const SizedBox(height: 16),
             Text(
-              needsSettings ? 'Gallery Access Required' : 'Permission Needed',
+              title ??
+                  (needsSettings
+                      ? 'Gallery Access Required'
+                      : 'Permission Needed'),
               style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                     fontWeight: FontWeight.w600,
                   ),
@@ -43,9 +52,10 @@ class PermissionView extends StatelessWidget {
             ),
             const SizedBox(height: 8),
             Text(
-              needsSettings
-                  ? 'Please enable gallery access in Settings to let SnapSort index your screenshots.'
-                  : 'SnapSort needs access to your screenshots to make them searchable.',
+              message ??
+                  (needsSettings
+                      ? 'Please enable gallery access in Settings to let SnapSort index your screenshots.'
+                      : 'SnapSort needs access to your screenshots to make them searchable.'),
               style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
                   ),

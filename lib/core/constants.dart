@@ -3,7 +3,12 @@
 class AppConstants {
   // Database
   static const String dbName = 'snap_index.db';
-  static const int dbVersion = 3;
+  static const int dbVersion = 4;
+
+  // Photos & Videos metadata filters.
+  static const int mediaHighResMinWidth = 3840;
+  static const int mediaHighResMinHeight = 2160;
+  static const int mediaLargeFileBytes = 50 * 1024 * 1024;
 
   // Regex patterns
   static final RegExp urlRegex = RegExp(
