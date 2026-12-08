@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:snap_index/core/constants.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
@@ -23,6 +24,7 @@ class DatabaseService {
 
   Database? _database;
   Future<Database>? _opening;
+  String? _databasePath;
 
   Future<Database> get database async {
     if (_database != null) return _database!;
@@ -31,8 +33,8 @@ class DatabaseService {
   }
 
   Future<Database> _open() async {
-    final dbPath = await getDatabasesPath();
-    final path = join(dbPath, AppConstants.dbName);
+    final path = await resolveDatabasePath();
+    _databasePath = path;
     _database = await openDatabase(
       path,
       version: AppConstants.dbVersion,
@@ -48,6 +50,30 @@ class DatabaseService {
       // writer, so forcing journal mode adds no benefit.
     );
     return _database!;
+  }
+
+  /// Resolves the on-disk database file and guarantees its parent exists.
+  ///
+  /// `sqflite_common_ffi`'s default `getDatabasesPath()` may resolve to a
+  /// relative directory in release Windows `.exe` builds, which surfaces as
+  /// `SqliteException(14): unable to open database file`. Windows therefore
+  /// uses the plugin-backed application support directory (`%APPDATA%`)
+  /// instead. Android keeps the native sqflite directory.
+  static Future<String> resolveDatabasePath() async {
+    if (Platform.isWindows) {
+      final supportDirectory = await getApplicationSupportDirectory();
+      return ensureDatabasePath(supportDirectory);
+    }
+    return ensureDatabasePath(Directory(await getDatabasesPath()));
+  }
+
+  /// Creates [directory] recursively and returns the database file path.
+  ///
+  /// Public so tests can verify the FFI path behavior against an isolated,
+  /// initially-missing directory.
+  static Future<String> ensureDatabasePath(Directory directory) async {
+    await directory.create(recursive: true);
+    return join(directory.path, AppConstants.dbName);
   }
 
   /// Opens the database. Safe to call multiple times.
@@ -191,7 +217,7 @@ class DatabaseService {
         // Not every SQLite build exposes WAL; the main file is still valid.
       }
 
-      final source = File(join(await getDatabasesPath(), AppConstants.dbName));
+      final source = File(_databasePath ?? await resolveDatabasePath());
       if (!await source.exists()) return null;
 
       final fileName =

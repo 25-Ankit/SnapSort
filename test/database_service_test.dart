@@ -3,6 +3,7 @@
 import 'dart:ffi';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:sqlite3/open.dart';
 import 'package:snap_index/core/constants.dart';
@@ -41,6 +42,41 @@ void main() {
 
   tearDown(() async {
     await db.close();
+  });
+
+  group('database path', () {
+    test('creates a missing nested directory before opening with FFI',
+        () async {
+      final root = await Directory.systemTemp.createTemp('snapsort_db_path_');
+      addTearDown(() async {
+        if (await root.exists()) await root.delete(recursive: true);
+      });
+
+      // Mirrors the Windows release failure mode: the directory does not
+      // exist yet, so opening the DB without creating it raises
+      // SqliteException(14).
+      final target = Directory(p.join(root.path, 'nested', 'support'));
+      expect(await target.exists(), isFalse);
+
+      final dbPath = await DatabaseService.ensureDatabasePath(target);
+      expect(await target.exists(), isTrue);
+      expect(p.join(target.path, AppConstants.dbName), dbPath);
+
+      final isolated = await databaseFactory.openDatabase(
+        dbPath,
+        options: OpenDatabaseOptions(
+          version: AppConstants.dbVersion,
+          onCreate: (db, version) => DatabaseService.createSchema(db),
+        ),
+      );
+      addTearDown(isolated.close);
+
+      final tables = await isolated.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'screenshots'",
+      );
+      expect(tables, hasLength(1));
+      expect(await isolated.getVersion(), AppConstants.dbVersion);
+    });
   });
 
   group('sanitizeFtsQuery', () {

@@ -44,6 +44,8 @@ app.*.map.json
 *.aab
 *.jks
 *.keystore
+# Local signing credentials (CI uses GitHub Secrets instead).
+android/key.properties
 android/local.properties
 **/local.properties
 

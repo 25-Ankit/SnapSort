@@ -1,9 +1,37 @@
+import java.util.Properties
+
 plugins {
     id "com.android.application"
     id "kotlin-android"
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id "dev.flutter.flutter-gradle-plugin"
 }
+
+// Release signing is driven by CI environment variables so every published
+// APK is signed with the same persistent key (required for in-app upgrades).
+// Local builds without a keystore fall back to debug signing.
+def keystoreProperties = new Properties()
+def keystorePropertiesFile = rootProject.file("key.properties")
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+}
+
+def resolveSigningValue = { String envName, String propertyName ->
+    def fromEnv = System.getenv(envName)
+    if (fromEnv != null && !fromEnv.trim().isEmpty()) return fromEnv.trim()
+    def fromFile = keystoreProperties.getProperty(propertyName)
+    return (fromFile != null && !fromFile.trim().isEmpty()) ? fromFile.trim() : null
+}
+
+def releaseStoreFile = resolveSigningValue("KEYSTORE_PATH", "storeFile")
+def releaseStorePassword = resolveSigningValue("KEYSTORE_PASSWORD", "storePassword")
+def releaseKeyAlias = resolveSigningValue("KEY_ALIAS", "keyAlias")
+def releaseKeyPassword = resolveSigningValue("KEY_PASSWORD", "keyPassword")
+def hasReleaseSigning = releaseStoreFile != null &&
+        releaseStorePassword != null &&
+        releaseKeyAlias != null &&
+        releaseKeyPassword != null &&
+        new File(releaseStoreFile).exists()
 
 android {
     namespace = "com.snapindex.snap_index"
@@ -27,9 +55,20 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile file(releaseStoreFile)
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            signingConfig = signingConfigs.debug
+            signingConfig hasReleaseSigning ? signingConfigs.release : signingConfigs.debug
             // Groovy DSL equivalents of isMinifyEnabled/isShrinkResources.
             minifyEnabled true
             shrinkResources true
