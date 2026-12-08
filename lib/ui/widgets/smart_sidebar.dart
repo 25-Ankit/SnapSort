@@ -11,7 +11,9 @@ import 'package:provider/provider.dart';
 import 'package:snap_index/data/models/smart_filter.dart';
 import 'package:snap_index/services/storage/windows_folder_adapter.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
+import 'package:snap_index/ui/screens/categories_screen.dart';
 import 'package:snap_index/ui/screens/settings_screen.dart';
+import 'package:snap_index/ui/widgets/category_card.dart';
 
 class SmartSidebar extends StatelessWidget {
   const SmartSidebar({super.key});
@@ -140,28 +142,71 @@ class _SidebarContentState extends State<_SidebarContent> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-          child: Text(
-            'Categories',
-            style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                  fontWeight: FontWeight.w600,
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+          padding: const EdgeInsets.fromLTRB(16, 0, 8, 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Categories',
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
                 ),
+              ),
+              IconButton(
+                key: const Key('open-categories-grid'),
+                tooltip: 'Expand category grid',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.open_in_full, size: 18),
+                onPressed: () {
+                  final navigator = Navigator.of(context);
+                  if (widget.closeOnSelect) navigator.pop();
+                  navigator.push(
+                    MaterialPageRoute(
+                      builder: (_) => const CategoriesScreen(),
+                    ),
+                  );
+                },
+              ),
+            ],
           ),
         ),
-        ...SmartCategory.filterableValues.map((cat) {
-          final isSelected = filter.smartCategory == cat;
-          final count = cat == SmartCategory.all
-              ? counts.values.fold(0, (a, b) => a + b)
-              : counts[cat.dbValue] ?? 0;
-          return _SidebarTile(
-            icon: _categoryIcon(cat),
-            label: cat.label,
-            count: count,
-            selected: isSelected,
-            onTap: () => _select(() => provider.setSmartCategory(cat)),
-          );
-        }),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              const spacing = 8.0;
+              const aspectRatio = 0.9;
+              final cardWidth =
+                  (constraints.maxWidth - spacing * 2) / 3;
+              return Wrap(
+                spacing: spacing,
+                runSpacing: spacing,
+                children: [
+                  for (final cat in SmartCategory.filterableValues)
+                    SizedBox(
+                      width: cardWidth,
+                      height: cardWidth / aspectRatio,
+                      child: CategoryCard(
+                        key: ValueKey('sidebar-category-${cat.name}'),
+                        category: cat,
+                        count: cat == SmartCategory.all
+                            ? counts.values.fold(0, (a, b) => a + b)
+                            : counts[cat.dbValue] ?? 0,
+                        cover:
+                            provider.categoryCovers[cat.dbValue ?? 'All'],
+                        selected: filter.smartCategory == cat,
+                        thumbnailSize: 160,
+                        onTap: () =>
+                            _select(() => provider.setSmartCategory(cat)),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
+        ),
       ],
     );
   }
@@ -368,21 +413,6 @@ class _SidebarContentState extends State<_SidebarContent> {
               color: Theme.of(context).colorScheme.primary, size: 18)
           : null,
     );
-  }
-
-  IconData _categoryIcon(SmartCategory cat) {
-    switch (cat) {
-      case SmartCategory.all:
-        return Icons.folder;
-      case SmartCategory.receipts:
-        return Icons.receipt_long;
-      case SmartCategory.codeLinks:
-        return Icons.code;
-      case SmartCategory.otpsCodes:
-        return Icons.pin;
-      case SmartCategory.general:
-        return Icons.folder_open;
-    }
   }
 
   IconData _deviceIcon(DeviceType dt) {

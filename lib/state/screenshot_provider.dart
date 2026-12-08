@@ -10,6 +10,7 @@ import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/smart_filter.dart';
 import 'package:snap_index/services/desktop/watched_folders_service.dart';
 import 'package:snap_index/services/indexing_service.dart';
+import 'package:snap_index/services/notifications/progress_notification_service.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 import 'package:snap_index/services/storage/storage_factory.dart';
 import 'package:snap_index/services/storage/windows_folder_adapter.dart';
@@ -73,6 +74,7 @@ class ScreenshotProvider extends ChangeNotifier {
   List<SourceAppCount> _sourceAppCounts = [];
   Map<String, int> _smartCategoryCounts = {};
   Map<String, int> _deviceTypeCounts = {};
+  Map<String, ScreenshotItem> _categoryCovers = const {};
 
   List<ScreenshotItem> get items => _items;
   SmartFilter get smartFilter => _smartFilter;
@@ -101,6 +103,9 @@ class ScreenshotProvider extends ChangeNotifier {
 
   /// Smart category counts for sidebar badges.
   Map<String, int> get smartCategoryCounts => _smartCategoryCounts;
+
+  /// Newest cover screenshot per category (plus `All`) for category cards.
+  Map<String, ScreenshotItem> get categoryCovers => _categoryCovers;
 
   /// Device type counts for sidebar badges.
   Map<String, int> get deviceTypeCounts => _deviceTypeCounts;
@@ -156,6 +161,7 @@ class ScreenshotProvider extends ChangeNotifier {
     if (_isInitialized) return;
     try {
       _indexing.setProgressCallback(_onIndexingProgress);
+      unawaited(ProgressNotificationService.instance.init());
       await _db.init();
       if (Platform.isWindows) {
         await loadWatchedFolders();
@@ -187,6 +193,7 @@ class ScreenshotProvider extends ChangeNotifier {
     _sourceAppCounts = await _db.getSourceAppCounts();
     _smartCategoryCounts = await _db.getSmartCategoryCounts();
     _deviceTypeCounts = await _db.getDeviceTypeCounts();
+    _categoryCovers = await _db.getLatestScreenshotPerCategory();
   }
 
   /// Run indexing pipeline
@@ -218,6 +225,13 @@ class ScreenshotProvider extends ChangeNotifier {
     _indexingProcessed = processed;
     _indexingTotal = total;
     _isIndexing = isIndexing;
+    unawaited(
+      ProgressNotificationService.instance.updateIndexing(
+        processed: processed,
+        total: total,
+        isIndexing: isIndexing,
+      ),
+    );
     if (!_disposed) notifyListeners();
   }
 
@@ -344,6 +358,11 @@ class ScreenshotProvider extends ChangeNotifier {
   /// Refresh all data (pull-to-refresh)
   Future<void> refresh() async {
     await runIndexing();
+  }
+
+  /// Most recent screenshot per category for the visual category cards.
+  Future<Map<String, ScreenshotItem>> loadCategoryCovers() {
+    return _db.getLatestScreenshotPerCategory();
   }
 
   /// Counts indexed rows and screenshots still waiting for OCR.

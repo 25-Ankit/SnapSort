@@ -512,6 +512,33 @@ class DatabaseService {
     return {for (var m in maps) m['category'] as String: m['count'] as int};
   }
 
+  /// Most recent screenshot per smart category, used as category-card covers.
+  ///
+  /// The result is keyed by the stored category value plus `All` for the
+  /// newest screenshot overall. Categories without screenshots are omitted.
+  Future<Map<String, ScreenshotItem>> getLatestScreenshotPerCategory() async {
+    final db = await database;
+    final maps = await db.rawQuery('''
+      SELECT s.* FROM screenshots s
+      INNER JOIN (
+        SELECT smart_category, MAX(created_at) AS max_created
+        FROM screenshots
+        GROUP BY smart_category
+      ) latest
+        ON latest.smart_category = s.smart_category
+        AND latest.max_created = s.created_at
+      ORDER BY s.created_at DESC
+    ''');
+
+    final covers = <String, ScreenshotItem>{};
+    for (final map in maps) {
+      final item = ScreenshotItem.fromMap(map);
+      covers.putIfAbsent(item.smartCategory, () => item);
+      covers.putIfAbsent('All', () => item);
+    }
+    return covers;
+  }
+
   /// Get screenshot counts per device type.
   Future<Map<String, int>> getDeviceTypeCounts() async {
     final db = await database;

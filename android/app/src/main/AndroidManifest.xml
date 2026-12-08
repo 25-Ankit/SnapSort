@@ -9,6 +9,11 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- Voice search / note dictation (Android only). -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Silent background progress notifications (Android 13+). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Data-sync foreground service used during LAN/hotspot transfers. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
@@ -40,6 +45,11 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <!-- Progress notification for active LAN/hotspot transfers. -->
+        <service
+            android:name=".TransferForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <!-- super_native_extensions/super_clipboard content provider. The
              authority must stay ${applicationId}.SuperClipboardDataProvider
              so image writes work in release builds. -->

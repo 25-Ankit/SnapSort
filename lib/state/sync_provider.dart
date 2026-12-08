@@ -9,6 +9,7 @@ import 'package:snap_index/core/platform_utils.dart';
 import 'package:snap_index/data/database_service.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/sync_session.dart';
+import 'package:snap_index/services/notifications/transfer_foreground_service.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 import 'package:snap_index/services/storage/storage_factory.dart';
 import 'package:snap_index/services/sync/local_sync_client.dart';
@@ -273,14 +274,48 @@ class SyncProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (client == null) {
       throw const SyncClientException(400, 'No remote device connected');
     }
-    final saved = await client.saveRemoteScreenshot(
-      item,
-      storage: _storage,
-      database: _db,
+
+    final transferId = 'download-${item.assetId}';
+    final cancellation = TransferCancellationToken();
+    final foreground = TransferForegroundService.instance;
+    foreground.registerCancel(transferId, cancellation.cancel);
+    await foreground.start(
+      id: transferId,
+      title: 'Downloading from remote',
+      text: 'Preparing transfer…',
+      indeterminate: true,
     );
-    _savedRemoteAssetIds.add(item.assetId);
-    _notify();
-    return saved;
+
+    try {
+      final saved = await client.saveRemoteScreenshot(
+        item,
+        storage: _storage,
+        database: _db,
+        cancellation: cancellation,
+        onProgress: (received, total) {
+          final text = total > 0
+              ? '${TransferForegroundService.formatBytes(received)}'
+                  ' / ${TransferForegroundService.formatBytes(total)}'
+              : TransferForegroundService.formatBytes(received);
+          unawaited(
+            foreground.update(
+              id: transferId,
+              progress: received,
+              maxProgress: total > 0 ? total : 0,
+              text: text,
+            ),
+          );
+        },
+      );
+      _savedRemoteAssetIds.add(item.assetId);
+      _notify();
+      return saved;
+    } on TransferCancelledException {
+      throw const SyncClientException(499, 'Transfer cancelled');
+    } finally {
+      foreground.unregisterCancel(transferId);
+      await foreground.stop(id: transferId);
+    }
   }
 
   Future<String> pushLocalScreenshot(ScreenshotItem item) async {
@@ -292,7 +327,42 @@ class SyncProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (bytes == null || bytes.isEmpty) {
       throw const SyncClientException(404, 'Screenshot file is unavailable');
     }
-    return client.pushScreenshot(item, bytes);
+
+    final transferId = 'upload-${item.assetId}';
+    final cancellation = TransferCancellationToken();
+    final foreground = TransferForegroundService.instance;
+    foreground.registerCancel(transferId, cancellation.cancel);
+    await foreground.start(
+      id: transferId,
+      title: 'Uploading to remote',
+      text: 'Sending ${TransferForegroundService.formatBytes(bytes.length)}…',
+      indeterminate: true,
+    );
+    try {
+      return await client.pushScreenshot(
+        item,
+        bytes,
+        cancellation: cancellation,
+        onProgress: (sent) {
+          final clamped = sent.clamp(0, bytes.length);
+          final text = '${TransferForegroundService.formatBytes(clamped)}'
+              ' / ${TransferForegroundService.formatBytes(bytes.length)}';
+          unawaited(
+            foreground.update(
+              id: transferId,
+              progress: clamped,
+              maxProgress: bytes.length,
+              text: text,
+            ),
+          );
+        },
+      );
+    } on TransferCancelledException {
+      throw const SyncClientException(499, 'Transfer cancelled');
+    } finally {
+      foreground.unregisterCancel(transferId);
+      await foreground.stop(id: transferId);
+    }
   }
 
   Future<bool> deleteRemoteScreenshot(String assetId) async {

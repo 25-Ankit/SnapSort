@@ -241,8 +241,68 @@ void main() {
     expect(file, storage.files['remote-a']);
   });
 
-  test('push imports the uploaded image and metadata on the host', () async {
+  test('fetchFile reports byte progress and honors cancellation', () async {
+    final bytes = storage.files['remote-a']!;
+    final updates = <List<int>>[];
+
+    final fetched = await client.fetchFile(
+      'remote-a',
+      onProgress: (received, total) => updates.add([received, total]),
+    );
+
+    expect(fetched, bytes);
+    expect(updates, isNotEmpty);
+    expect(updates.last[0], bytes.length);
+    expect(updates.last[1], bytes.length);
+
+    final cancelled = TransferCancellationToken()..cancel();
+    await expectLater(
+      client.fetchFile('remote-a', cancellation: cancelled),
+      throwsA(isA<TransferCancelledException>()),
+    );
+  });
+
+  test('push reports upload progress and honors cancellation', () async {
     final pushed = ScreenshotItem(
+      assetId: 'upload-progress-item',
+      filePath: '/client/upload.png',
+      createdAt: now + 7000,
+      width: 1600,
+      height: 1200,
+      sourceApp: 'Telegram',
+      deviceType: 'Desktop',
+      smartCategory: 'General',
+      extractedText: '',
+      detectedUrls: const [],
+      hasLinks: false,
+      indexedAt: now,
+    );
+    final large = Uint8List.fromList([
+      0xFF,
+      0xD8,
+      0xFF,
+      ...List<int>.filled(400 * 1024, 7),
+      0xFF,
+      0xD9,
+    ]);
+
+    final updates = <int>[];
+    await client.pushScreenshot(
+      pushed,
+      large,
+      onProgress: updates.add,
+    );
+    expect(updates, isNotEmpty);
+    expect(updates.last, greaterThan(large.length));
+
+    final cancelled = TransferCancellationToken()..cancel();
+    await expectLater(
+      client.pushScreenshot(pushed, large, cancellation: cancelled),
+      throwsA(isA<TransferCancelledException>()),
+    );
+  });
+
+  test('push imports the uploaded image and metadata on the host', () async {    final pushed = ScreenshotItem(
       assetId: 'client-item',
       filePath: '/client/item.png',
       createdAt: now + 5000,

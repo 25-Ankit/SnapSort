@@ -25,6 +25,23 @@ class SyncClientException implements Exception {
   String toString() => 'SyncClientException($statusCode): $message';
 }
 
+/// Raised when the user cancels an in-flight LAN transfer.
+class TransferCancelledException implements Exception {
+  const TransferCancelledException();
+
+  @override
+  String toString() => 'TransferCancelledException';
+}
+
+/// Cooperative cancellation flag shared by the UI and the byte stream.
+class TransferCancellationToken {
+  bool _cancelled = false;
+
+  bool get isCancelled => _cancelled;
+
+  void cancel() => _cancelled = true;
+}
+
 class LocalSyncClient {
   LocalSyncClient({
     required this.session,
@@ -88,23 +105,61 @@ class LocalSyncClient {
     return _readBytes(response);
   }
 
-  Future<Uint8List> fetchFile(String assetId) async {
+  Future<Uint8List> fetchFile(
+    String assetId, {
+    void Function(int received, int total)? onProgress,
+    TransferCancellationToken? cancellation,
+  }) async {
     final response = await _open(
       'GET',
       '/screenshots/${Uri.encodeComponent(assetId)}/file',
     );
-    return _readBytes(response);
+    if (response.statusCode == HttpStatus.unauthorized) {
+      await _drain(response);
+      throw const SyncClientException(401, 'Pairing token rejected');
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      await _drain(response);
+      throw SyncClientException(
+        response.statusCode,
+        'Image request failed',
+      );
+    }
+
+    final total = response.contentLength;
+    final builder = BytesBuilder(copy: false);
+    var received = 0;
+    await for (final chunk in response) {
+      if (cancellation?.isCancelled ?? false) {
+        // Exiting the loop cancels the underlying response subscription.
+        throw const TransferCancelledException();
+      }
+      builder.add(chunk);
+      received += chunk.length;
+      onProgress?.call(received, total);
+    }
+    return builder.takeBytes();
   }
 
-  /// Downloads a remote image, imports it into local storage, and indexes it.
-  /// Returns the saved local item so callers can open it in the viewer.
+  /// Downloads a remote screenshot, imports it into local storage, and indexes
+  /// it. Optional progress/cancellation hooks keep large hotspot transfers
+  /// observable without buffering more than one chunk at a time.
   Future<ScreenshotItem> saveRemoteScreenshot(
     RemoteScreenshotDto item, {
     required ScreenshotStorage storage,
     DatabaseService? database,
+    void Function(int received, int total)? onProgress,
+    TransferCancellationToken? cancellation,
   }) async {
     final db = database ?? DatabaseService.instance;
-    final bytes = await fetchFile(item.assetId);
+    final bytes = await fetchFile(
+      item.assetId,
+      onProgress: onProgress,
+      cancellation: cancellation,
+    );
+    if (cancellation?.isCancelled ?? false) {
+      throw const TransferCancelledException();
+    }
     final extension = _extensionForBytes(bytes);
     final fileName =
         'snapsort_${item.createdAt}_${item.sourceApp.toLowerCase()}$extension';
@@ -140,6 +195,8 @@ class LocalSyncClient {
     ScreenshotItem item,
     Uint8List bytes, {
     String? fileName,
+    void Function(int sent)? onProgress,
+    TransferCancellationToken? cancellation,
   }) async {
     final boundary =
         'snapsort-${DateTime.now().microsecondsSinceEpoch}-${Random.secure().nextInt(1 << 32)}';
@@ -187,6 +244,8 @@ class LocalSyncClient {
       '/screenshots/push',
       body: body,
       contentType: 'multipart/form-data; boundary=$boundary',
+      onProgress: onProgress,
+      cancellation: cancellation,
     );
     final decoded = await _decodeJson(response);
     return (decoded['asset_id'] ?? decoded['assetId'] ?? '').toString();
@@ -216,6 +275,8 @@ class LocalSyncClient {
     Map<String, String>? query,
     List<int>? body,
     String? contentType,
+    void Function(int sent)? onProgress,
+    TransferCancellationToken? cancellation,
   }) async {
     final uri = Uri(
       scheme: 'http',
@@ -235,7 +296,19 @@ class LocalSyncClient {
     }
     if (body != null) {
       request.headers.contentLength = body.length;
-      request.add(body);
+      const chunkSize = 256 * 1024;
+      var sent = 0;
+      while (sent < body.length) {
+        if (cancellation?.isCancelled ?? false) {
+          request.abort();
+          throw const TransferCancelledException();
+        }
+        final end = min(sent + chunkSize, body.length);
+        request.add(body.sublist(sent, end));
+        sent = end;
+        onProgress?.call(sent);
+        await request.flush();
+      }
     }
     return request.close();
   }

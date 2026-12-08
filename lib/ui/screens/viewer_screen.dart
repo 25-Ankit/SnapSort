@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:provider/provider.dart';
+import 'package:snap_index/core/date_grouping.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/services/desktop/clipboard_service.dart';
 import 'package:snap_index/services/desktop/drag_service.dart';
@@ -351,17 +352,38 @@ class _ViewerScreenState extends State<ViewerScreen>
                         ),
                       ),
                       const SizedBox(width: 8),
-                      // Category & source app badge
-                      CategoryAppBadge(
-                        smartCategory: item.smartCategory,
-                        sourceApp: item.sourceApp,
+                      // Category, source app, and exact capture timestamp.
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            CategoryAppBadge(
+                              smartCategory: item.smartCategory,
+                              sourceApp: item.sourceApp,
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              formatFullTimestamp(
+                                DateTime.fromMillisecondsSinceEpoch(
+                                  item.createdAt,
+                                ),
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                      const Spacer(),
                       Text(
                         '${_currentIndex + 1} / ${widget.items.length}',
                         style: const TextStyle(color: Colors.white),
                       ),
-                      const Spacer(),
                       const SizedBox(width: 48), // balance
                     ],
                   ),
@@ -420,17 +442,19 @@ class _ViewerScreenState extends State<ViewerScreen>
               if (_showDetailsSheet) _buildDetailsSheet(),
             ],
           ),
-          floatingActionButton: FloatingActionButton(
-            onPressed: () =>
-                setState(() => _showDetailsSheet = !_showDetailsSheet),
-            backgroundColor: Colors.black.withOpacity(0.7),
-            child: Icon(
-              _showDetailsSheet
-                  ? Icons.keyboard_arrow_down
-                  : Icons.keyboard_arrow_up,
-              color: Colors.white,
-            ),
-          ),
+          // While the details sheet is open it owns the bottom-right corner;
+          // keeping the FAB would cover the sheet's copy-link controls.
+          floatingActionButton: _showDetailsSheet
+              ? null
+              : FloatingActionButton(
+                  onPressed: () =>
+                      setState(() => _showDetailsSheet = true),
+                  backgroundColor: Colors.black.withOpacity(0.7),
+                  child: const Icon(
+                    Icons.keyboard_arrow_up,
+                    color: Colors.white,
+                  ),
+                ),
         ),
       ),
     );
@@ -473,14 +497,54 @@ class _ViewerScreenState extends State<ViewerScreen>
               ),
               child: Column(
                 children: [
-                  // Drag handle
-                  Container(
-                    margin: const EdgeInsets.only(top: 12),
-                    width: 40,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: Colors.grey,
-                      borderRadius: BorderRadius.circular(2),
+                  // Drag handle, exact capture timestamp, and close affordance.
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 10, 4, 0),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 40,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: Colors.grey,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Icon(
+                          Icons.schedule,
+                          size: 16,
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            formatFullTimestamp(
+                              DateTime.fromMillisecondsSinceEpoch(
+                                _currentItem.createdAt,
+                              ),
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodySmall
+                                ?.copyWith(
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Hide details',
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(Icons.keyboard_arrow_down),
+                          onPressed: () =>
+                              setState(() => _showDetailsSheet = false),
+                        ),
+                      ],
                     ),
                   ),
                   // Tabs for OCR Text and Tags/Notes

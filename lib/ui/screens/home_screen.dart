@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:snap_index/core/constants.dart';
+import 'package:snap_index/core/date_grouping.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/smart_filter.dart';
 import 'package:snap_index/services/desktop/clipboard_service.dart';
@@ -17,6 +18,7 @@ import 'package:snap_index/ui/screens/settings_screen.dart';
 import 'package:snap_index/ui/screens/sync_screen.dart';
 import 'package:snap_index/ui/screens/viewer_screen.dart';
 import 'package:snap_index/ui/widgets/empty_state.dart';
+import 'package:snap_index/ui/widgets/date_header.dart';
 import 'package:snap_index/ui/widgets/permission_view.dart';
 import 'package:snap_index/ui/widgets/screenshot_tile.dart';
 import 'package:snap_index/ui/widgets/smart_sidebar.dart';
@@ -636,37 +638,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       child: _buildEmptyState(provider),
                     )
                   else
-                    SliverPadding(
-                      padding: const EdgeInsets.all(12),
-                      sliver: SliverGrid(
-                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: _wideColumns,
-                          crossAxisSpacing: 12,
-                          mainAxisSpacing: 12,
-                          childAspectRatio: 0.85,
-                        ),
-                        delegate: SliverChildBuilderDelegate(
-                          (context, index) {
-                            final item = provider.items[index];
-                            return ScreenshotTile(
-                              key: ValueKey('screenshot-tile-$index'),
-                              item: item,
-                              hasLinks: item.hasLinks,
-                              focused: index ==
-                                  _focusedIndex.clamp(
-                                      0, provider.items.length - 1),
-                              showHoverActions: _layoutIsWide,
-                              onCopy: () => _copyImage(provider, item),
-                              onDelete: () => _confirmDelete(provider, item),
-                              onTap: () {
-                                setState(() => _focusedIndex = index);
-                                _openViewer(provider, index);
-                              },
-                            );
-                          },
-                          childCount: provider.items.length,
-                        ),
-                      ),
+                    ..._buildGallerySlivers(
+                      provider,
+                      columns: _wideColumns,
+                      spacing: 12,
                     ),
                   const SliverToBoxAdapter(
                     child: SizedBox(height: 24),
@@ -741,36 +716,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 child: _buildEmptyState(provider),
               )
             else
-              SliverPadding(
-                padding: const EdgeInsets.all(12),
-                sliver: SliverGrid(
-                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: _compactColumns,
-                    crossAxisSpacing: 8,
-                    mainAxisSpacing: 8,
-                    childAspectRatio: 0.85,
-                  ),
-                  delegate: SliverChildBuilderDelegate(
-                    (context, index) {
-                      final item = provider.items[index];
-                      return ScreenshotTile(
-                        key: ValueKey('screenshot-tile-$index'),
-                        item: item,
-                        hasLinks: item.hasLinks,
-                        focused: index ==
-                            _focusedIndex.clamp(0, provider.items.length - 1),
-                        showHoverActions: _layoutIsWide,
-                        onCopy: () => _copyImage(provider, item),
-                        onDelete: () => _confirmDelete(provider, item),
-                        onTap: () {
-                          setState(() => _focusedIndex = index);
-                          _openViewer(provider, index);
-                        },
-                      );
-                    },
-                    childCount: provider.items.length,
-                  ),
-                ),
+              ..._buildGallerySlivers(
+                provider,
+                columns: _compactColumns,
+                spacing: 8,
               ),
             const SliverToBoxAdapter(
               child: SizedBox(height: 24),
@@ -779,6 +728,63 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         ),
       ),
     );
+  }
+
+  /// Emits one date header + grid per chronological bucket. Entries retain
+  /// their index in the provider list so viewer navigation stays continuous.
+  List<Widget> _buildGallerySlivers(
+    ScreenshotProvider provider, {
+    required int columns,
+    required double spacing,
+  }) {
+    final buckets = groupScreenshotsByDate(provider.items);
+    final slivers = <Widget>[];
+
+    for (final bucket in buckets) {
+      slivers.add(
+        SliverToBoxAdapter(
+          child: DateHeader(
+            key: ValueKey('date-header-${bucket.key}'),
+            label: bucket.label,
+          ),
+        ),
+      );
+      slivers.add(
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+          sliver: SliverGrid(
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: columns,
+              crossAxisSpacing: spacing,
+              mainAxisSpacing: spacing,
+              childAspectRatio: 0.85,
+            ),
+            delegate: SliverChildBuilderDelegate(
+              (context, index) {
+                final entry = bucket.entries[index];
+                final item = entry.item;
+                return ScreenshotTile(
+                  key: ValueKey('screenshot-tile-${entry.index}'),
+                  item: item,
+                  hasLinks: item.hasLinks,
+                  focused: entry.index ==
+                      _focusedIndex.clamp(0, provider.items.length - 1),
+                  showHoverActions: _layoutIsWide,
+                  onCopy: () => _copyImage(provider, item),
+                  onDelete: () => _confirmDelete(provider, item),
+                  onTap: () {
+                    setState(() => _focusedIndex = entry.index);
+                    _openViewer(provider, entry.index);
+                  },
+                );
+              },
+              childCount: bucket.entries.length,
+            ),
+          ),
+        ),
+      );
+    }
+    return slivers;
   }
 
   Widget _buildSearchBar(ScreenshotProvider provider) {

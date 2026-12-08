@@ -484,6 +484,36 @@ void main() {
     });
   });
 
+  group('category covers', () {
+    test('returns the newest screenshot per category plus All', () async {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      ScreenshotItem item(String id, int createdAt, String category) {
+        return ScreenshotItem(
+          assetId: id,
+          createdAt: createdAt,
+          smartCategory: category,
+          extractedText: '',
+          detectedUrls: const [],
+          hasLinks: false,
+          indexedAt: now,
+        );
+      }
+
+      await service.upsertScreenshots([
+        item('receipt-old', now - 2000, 'Receipts'),
+        item('general-only', now - 1000, 'General'),
+        item('receipt-new', now, 'Receipts'),
+      ]);
+
+      final covers = await service.getLatestScreenshotPerCategory();
+
+      expect(covers['Receipts']?.assetId, 'receipt-new');
+      expect(covers['General']?.assetId, 'general-only');
+      expect(covers['All']?.assetId, 'receipt-new');
+      expect(covers.containsKey('Code & Links'), isFalse);
+    });
+  });
+
   group('persistence', () {
     test('upsert then delete purges both tables', () async {
       final now = DateTime.now().millisecondsSinceEpoch;

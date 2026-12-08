@@ -31,6 +31,9 @@ dependencies:
   qr_flutter: ^4.1.0
   mobile_scanner: ^5.2.3
   shared_preferences: ^2.5.0
+  # Silent progress notifications (indexing + LAN transfers).
+  # 17.x is the newest major line compatible with Flutter 3.24.3 / Dart 3.5.
+  flutter_local_notifications: ^17.2.4
   # On-device Android speech recognition for voice search and note dictation.
   # Guarded so desktop builds and tests never touch the native channel.
   # 7.2.0+ reads `flutter.compileSdkVersion` from the plugin Gradle project,
