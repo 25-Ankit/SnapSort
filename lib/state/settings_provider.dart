@@ -19,6 +19,7 @@ class SettingsProvider extends ChangeNotifier {
   static const String _deviceNameKey = 'snapsort.custom_device_name';
   static const String _duplicatePromptKey = 'snapsort.duplicate_save_prompt';
   static const String _voiceLocaleKey = 'snapsort.voice_locale';
+  static const String _includeDevBuildsKey = 'snapsort.include_dev_builds';
 
   SharedPreferences? _preferences;
   bool _loaded = false;
@@ -31,6 +32,7 @@ class SettingsProvider extends ChangeNotifier {
   String _customDeviceName = '';
   bool _duplicateSavePrompt = true;
   String? _voiceLocaleId;
+  bool _includeDevBuilds = false;
 
   bool get isLoaded => _loaded;
   ThemeMode get themeMode => _themeMode;
@@ -40,6 +42,7 @@ class SettingsProvider extends ChangeNotifier {
   bool get autoIndexNewScreenshots => _autoIndexNewScreenshots;
   String get customDeviceName => _customDeviceName;
   bool get duplicateSavePrompt => _duplicateSavePrompt;
+  bool get includeDevBuilds => _includeDevBuilds;
 
   /// Null means "use the device / system speech locale".
   String? get voiceLocaleId => _voiceLocaleId;
@@ -74,6 +77,7 @@ class SettingsProvider extends ChangeNotifier {
     _autoIndexNewScreenshots = prefs.getBool(_autoIndexKey) ?? true;
     _customDeviceName = (prefs.getString(_deviceNameKey) ?? '').trim();
     _duplicateSavePrompt = prefs.getBool(_duplicatePromptKey) ?? true;
+    _includeDevBuilds = prefs.getBool(_includeDevBuildsKey) ?? false;
     final locale = prefs.getString(_voiceLocaleKey);
     _voiceLocaleId = (locale == null || locale.trim().isEmpty) ? null : locale;
 
@@ -152,6 +156,13 @@ class SettingsProvider extends ChangeNotifier {
     } else {
       await prefs.setString(_voiceLocaleKey, next);
     }
+  }
+
+  Future<void> setIncludeDevBuilds(bool enabled) async {
+    _includeDevBuilds = enabled;
+    notifyListeners();
+    final prefs = await _prefs();
+    await prefs.setBool(_includeDevBuildsKey, enabled);
   }
 
   static ThemeMode _decodeThemeMode(String? value) {

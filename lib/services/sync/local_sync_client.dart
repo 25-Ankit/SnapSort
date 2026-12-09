@@ -277,7 +277,7 @@ class LocalSyncClient {
       final headResult = await fetchMediaRaw(item.id, rangeStart: 0, rangeEnd: 0);
       serverSha256 = headResult.sha256;
 
-      if (serverSha256 != null && serverSha256.isNotEmpty) {
+      if (serverSha256.isNotEmpty) {
         final fileBytes = await tempFile.readAsBytes();
         final localSha256 = sha256.convert(fileBytes).toString();
         if (localSha256.toLowerCase() != serverSha256.toLowerCase()) {
@@ -297,7 +297,7 @@ class LocalSyncClient {
       }
 
       // Determine SHA-256 for local storage.
-      final finalSha256 = serverSha256 ?? sha256.convert(await tempFile.readAsBytes()).toString();
+      final finalSha256 = serverSha256.toString();
 
       final localItem = item.toMediaItem(sha256: finalSha256).copyWith(
         createdAt: item.createdAt > 0

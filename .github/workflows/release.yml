@@ -142,4 +142,4 @@ jobs:
             release-apks/SnapSort-Android-11-to-16-x86_64.apk
             SnapSort-Windows-x64.zip
           draft: false
-          prerelease: false
+          prerelease: ${{ contains(github.ref, '-') }}

@@ -688,7 +688,7 @@ class LocalSyncServer {
         await _servePartialContent(
           response,
           filePath,
-          rangeHeader!,
+          rangeHeader,
           fileSize,
           mimeType,
           sha256 ?? '',
@@ -702,7 +702,7 @@ class LocalSyncServer {
           await _servePartialContentFromBytes(
             response,
             bytes,
-            rangeHeader!,
+            rangeHeader,
             mimeType,
             sha256 ?? '',
           );

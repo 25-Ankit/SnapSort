@@ -2,7 +2,7 @@ name: snap_index
 description: "SnapSort (Screen Organizer): a fast, free, offline-first Flutter app that automatically indexes screenshots on Android and Windows using on-device OCR, making every screenshot instantly searchable."
 publish_to: 'none'
 
-version: 1.0.0+1
+version: 1.1.0-beta.1+2
 
 environment:
   sdk: ^3.5.3
@@ -50,6 +50,12 @@ dependencies:
   super_drag_and_drop: ^0.8.24
   # SHA-256 for lossless transfer verification (Phase 3).
   crypto: ^3.0.5
+  # HTTP client for GitHub release downloads (Phase 4).
+  http: ^1.0.0
+  # In-app update checker (Phase 4).
+  package_info_plus: ^8.0.0
+  device_info_plus: ^10.0.0
+  open_filex: ^5.0.0
 
 dev_dependencies:
   flutter_test:
