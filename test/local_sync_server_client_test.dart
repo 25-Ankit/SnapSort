@@ -11,6 +11,7 @@ import 'package:snap_index/core/constants.dart';
 import 'package:snap_index/data/database_service.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/sync_session.dart';
+import 'package:snap_index/services/storage/media_storage.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 import 'package:snap_index/services/sync/local_sync_client.dart';
 import 'package:snap_index/services/sync/local_sync_server.dart';
@@ -90,6 +91,101 @@ Uint8List _jpeg(int seed) {
   return Uint8List.fromList([0xFF, 0xD8, 0xFF, seed, 0xFF, 0xD9]);
 }
 
+/// In-memory MediaStorage used by the Phase 3 /api/media endpoints.
+class _MemoryMediaStorage implements MediaStorage {
+  final Map<String, Uint8List> files = {};
+  final Map<String, Uint8List> thumbnails = {};
+  final Map<String, String> paths = {};
+  int _nextImport = 0;
+
+  @override
+  Stream<void> get changes => const Stream<void>.empty();
+
+  @override
+  Future<StoragePermissionStatus> checkPermission() async =>
+      StoragePermissionStatus.granted;
+
+  @override
+  Future<StoragePermissionStatus> requestPermission() async =>
+      StoragePermissionStatus.granted;
+
+  @override
+  Future<bool> openSettings() async => false;
+
+  @override
+  Future<List<StorageMedia>> listMedia() async => const [];
+
+  @override
+  Future<Uint8List?> loadThumbnail(String id, {int size = 300}) async =>
+      thumbnails[id] ?? files[id];
+
+  @override
+  Future<Uint8List?> loadFileBytes(String id) async => files[id];
+
+  @override
+  Future<String?> getFilePath(String id) async => paths[id];
+
+  @override
+  Future<StorageMedia?> importMedia(
+    Uint8List bytes, {
+    required String fileName,
+    String? title,
+    bool isVideo = false,
+  }) async {
+    final id = 'media-${_nextImport++}';
+    files[id] = bytes;
+    thumbnails[id] = bytes;
+    paths[id] = '/memory/$id/$fileName';
+    return StorageMedia(
+      id: id,
+      filePath: paths[id]!,
+      isVideo: isVideo,
+      createdAt: DateTime.now(),
+      fileSize: bytes.length,
+      width: 1080,
+      height: 1920,
+      durationMs: isVideo ? 1000 : 0,
+      mimeType: isVideo ? 'video/mp4' : 'image/jpeg',
+    );
+  }
+
+  @override
+  Future<bool> delete(String id) async {
+    files.remove(id);
+    thumbnails.remove(id);
+    paths.remove(id);
+    return true;
+  }
+
+  @override
+  Future<void> dispose() async {}
+
+  @override
+  Future<StorageMedia?> importMediaFromFile(
+    File sourceFile, {
+    required String fileName,
+    String? title,
+    bool isVideo = false,
+  }) async {
+    final id = 'media-${_nextImport++}';
+    final bytes = await sourceFile.readAsBytes();
+    files[id] = bytes;
+    thumbnails[id] = bytes;
+    paths[id] = '/memory/$id/$fileName';
+    return StorageMedia(
+      id: id,
+      filePath: paths[id]!,
+      isVideo: isVideo,
+      createdAt: DateTime.now(),
+      fileSize: bytes.length,
+      width: 1080,
+      height: 1920,
+      durationMs: isVideo ? 1000 : 0,
+      mimeType: isVideo ? 'video/mp4' : 'image/jpeg',
+    );
+  }
+}
+
 void main() {
   setUpAll(() {
     sqfliteFfiInit();
@@ -98,6 +194,7 @@ void main() {
 
   late Database db;
   late _MemoryStorage storage;
+  late _MemoryMediaStorage mediaStorage;
   late LocalSyncServer server;
   late LocalSyncClient client;
   late SyncSession hostSession;
@@ -163,8 +260,11 @@ void main() {
       storage.thumbnails[items[i].assetId] = _jpeg(20 + i);
     }
 
+    mediaStorage = _MemoryMediaStorage();
+
     server = LocalSyncServer(
       storage: storage,
+      mediaStorage: mediaStorage,
       database: DatabaseService.instance,
       deviceName: 'Test Host',
       platform: 'linux',

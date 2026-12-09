@@ -4,6 +4,7 @@
 // This path is intentionally OCR-free and separate from AndroidGalleryAdapter
 // so the Screenshots tab keeps its image-only permission and OCR pipeline.
 
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:photo_manager/photo_manager.dart';
@@ -153,6 +154,94 @@ class AndroidMediaAdapter implements MediaStorage {
     } catch (_) {
       // The OS may cancel the scoped-storage delete confirmation.
       return false;
+    }
+  }
+
+  @override
+  Future<StorageMedia?> importMedia(
+    Uint8List bytes, {
+    required String fileName,
+    String? title,
+    bool isVideo = false,
+  }) async {
+    try {
+      AssetEntity asset;
+      if (isVideo) {
+        // photo_manager's Android editor saves videos from a File on disk,
+        // so stream the received bytes into a temp file first.
+        final tempDir = await Directory.systemTemp.createTemp('snapsort_video');
+        final tempFile = File('${tempDir.path}/$fileName');
+        await tempFile.writeAsBytes(bytes);
+        asset = await PhotoManager.editor.saveVideo(
+          tempFile,
+          relativePath: 'Movies/SnapSort',
+        );
+        await tempDir.delete(recursive: true);
+      } else {
+        asset = await PhotoManager.editor.saveImage(
+          bytes,
+          filename: fileName,
+          title: title,
+          relativePath: 'Pictures/SnapSort',
+        );
+      }
+      _assetCache[asset.id] = asset;
+      return StorageMedia(
+        id: asset.id,
+        filePath: '',
+        isVideo: isVideo,
+        createdAt: asset.createDateTime,
+        fileSize: bytes.length,
+        width: asset.width,
+        height: asset.height,
+        durationMs: isVideo ? asset.duration * 1000 : 0,
+        mimeType: asset.mimeType ?? (isVideo ? 'video/mp4' : 'image/jpeg'),
+      );
+    } catch (_) {
+      // Scoped storage can reject writes when the gallery is unavailable.
+      return null;
+    }
+  }
+
+  @override
+  Future<StorageMedia?> importMediaFromFile(
+    File sourceFile, {
+    required String fileName,
+    String? title,
+    bool isVideo = false,
+  }) async {
+    try {
+      AssetEntity asset;
+      if (isVideo) {
+        // Use saveVideo with the existing file directly (no copy needed).
+        asset = await PhotoManager.editor.saveVideo(
+          sourceFile,
+          relativePath: 'Movies/SnapSort',
+        );
+      } else {
+        // Use saveImageWithPath with the existing file directly.
+        asset = await PhotoManager.editor.saveImageWithPath(
+          sourceFile.path,
+          title: title,
+          relativePath: 'Pictures/SnapSort',
+        );
+      }
+      _assetCache[asset.id] = asset;
+      final stat = await sourceFile.stat();
+      return StorageMedia(
+        id: asset.id,
+        filePath: '',
+        isVideo: isVideo,
+        createdAt: asset.createDateTime,
+        fileSize: stat.size,
+        width: asset.width,
+        height: asset.height,
+        durationMs: isVideo ? asset.duration * 1000 : 0,
+        mimeType: asset.mimeType ?? (isVideo ? 'video/mp4' : 'image/jpeg'),
+      );
+    } catch (_) {
+      // Scoped storage can reject writes when the gallery is unavailable.
+      return null;
     }
   }
 

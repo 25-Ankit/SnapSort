@@ -7,9 +7,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:snap_index/core/platform_utils.dart';
 import 'package:snap_index/data/database_service.dart';
+import 'package:snap_index/data/models/media_item.dart';
+import 'package:snap_index/data/models/remote_media_dto.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/sync_session.dart';
 import 'package:snap_index/services/notifications/transfer_foreground_service.dart';
+import 'package:snap_index/services/storage/media_storage.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 import 'package:snap_index/services/storage/storage_factory.dart';
 import 'package:snap_index/services/sync/local_sync_client.dart';
@@ -19,13 +22,16 @@ import 'package:snap_index/state/settings_provider.dart';
 class SyncProvider extends ChangeNotifier with WidgetsBindingObserver {
   SyncProvider({
     ScreenshotStorage? storage,
+    MediaStorage? mediaStorage,
     DatabaseService? database,
     SettingsProvider? settings,
   })  : _storage = storage ?? createScreenshotStorage(),
+        _mediaStorage = mediaStorage ?? createMediaStorage(),
         _db = database ?? DatabaseService.instance,
         _settings = settings;
 
   final ScreenshotStorage _storage;
+  final MediaStorage _mediaStorage;
   final DatabaseService _db;
   final SettingsProvider? _settings;
 
@@ -121,6 +127,7 @@ class SyncProvider extends ChangeNotifier with WidgetsBindingObserver {
     try {
       server = LocalSyncServer(
         storage: _storage,
+        mediaStorage: _mediaStorage,
         database: _db,
         deviceName: _settings?.deviceNameFor(PlatformUtils.platformName),
       );
@@ -308,6 +315,81 @@ class SyncProvider extends ChangeNotifier with WidgetsBindingObserver {
         },
       );
       _savedRemoteAssetIds.add(item.assetId);
+      _notify();
+      return saved;
+    } on TransferCancelledException {
+      throw const SyncClientException(499, 'Transfer cancelled');
+    } finally {
+      foreground.unregisterCancel(transferId);
+      await foreground.stop(id: transferId);
+    }
+  }
+
+  // Phase 3: Media (Photos & Videos) tab support.
+
+  /// Fetches paginated media items from the remote device.
+  /// tab: 'screenshots' or 'gallery' (photos & videos).
+  Future<List<RemoteMediaDto>> fetchRemoteMediaItems({
+    String tab = 'screenshots',
+    int page = 1,
+  }) async {
+    final client = _client;
+    if (client == null) {
+      throw const SyncClientException(400, 'No remote device connected');
+    }
+    return client.fetchMediaItems(tab: tab, page: page);
+  }
+
+  /// Fetches a thumbnail for a remote media item.
+  Future<Uint8List> fetchRemoteMediaThumbnail(String assetId, {int size = 320}) {
+    final client = _client;
+    if (client == null) {
+      throw const SyncClientException(400, 'No remote device connected');
+    }
+    return client.fetchMediaThumbnail(assetId, size: size);
+  }
+
+  /// Downloads a remote media item (photo or video) with SHA-256 verification,
+  /// resumable range support, and live progress in the foreground notification.
+  Future<MediaItem> saveRemoteMedia(RemoteMediaDto item) async {
+    final client = _client;
+    if (client == null) {
+      throw const SyncClientException(400, 'No remote device connected');
+    }
+
+    final transferId = 'download-media-${item.id}';
+    final cancellation = TransferCancellationToken();
+    final foreground = TransferForegroundService.instance;
+    foreground.registerCancel(transferId, cancellation.cancel);
+    await foreground.start(
+      id: transferId,
+      title: 'Downloading ${item.isVideo ? 'video' : 'photo'}',
+      text: 'Preparing transfer…',
+      indeterminate: true,
+    );
+
+    try {
+      final saved = await client.saveRemoteMedia(
+        item,
+        storage: _mediaStorage,
+        database: _db,
+        cancellation: cancellation,
+        onProgress: (received, total) {
+          final text = total > 0
+              ? '${TransferForegroundService.formatBytes(received)}'
+                  ' / ${TransferForegroundService.formatBytes(total)}'
+              : TransferForegroundService.formatBytes(received);
+          unawaited(
+            foreground.update(
+              id: transferId,
+              progress: received,
+              maxProgress: total > 0 ? total : 0,
+              text: text,
+            ),
+          );
+        },
+      );
+      _savedRemoteAssetIds.add(item.id);
       _notify();
       return saved;
     } on TransferCancelledException {

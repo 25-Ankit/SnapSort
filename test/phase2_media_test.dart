@@ -61,6 +61,22 @@ class _FakeMediaStorage implements MediaStorage {
   Future<String?> getFilePath(String id) async => id;
 
   @override
+  Future<StorageMedia?> importMedia(
+    Uint8List bytes, {
+    required String fileName,
+    String? title,
+    bool isVideo = false,
+  }) async => null;
+
+  @override
+  Future<StorageMedia?> importMediaFromFile(
+    File sourceFile, {
+    required String fileName,
+    String? title,
+    bool isVideo = false,
+  }) async => null;
+
+  @override
   Future<bool> delete(String id) async {
     deleteCount++;
     media = media.where((item) => item.id != id).toList();

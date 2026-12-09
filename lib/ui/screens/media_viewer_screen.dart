@@ -11,6 +11,7 @@ import 'package:provider/provider.dart';
 import 'package:snap_index/core/date_grouping.dart';
 import 'package:snap_index/core/media_format.dart';
 import 'package:snap_index/data/models/media_item.dart';
+import 'package:snap_index/data/models/sync_session.dart';
 import 'package:snap_index/state/media_provider.dart';
 import 'package:video_player/video_player.dart';
 
@@ -19,10 +20,14 @@ class MediaViewerScreen extends StatefulWidget {
     super.key,
     required this.items,
     required this.initialIndex,
+    this.remoteSession,
   });
 
   final List<MediaItem> items;
   final int initialIndex;
+  /// Optional remote session for streaming videos from another device.
+  /// When provided, videos are played via network URL with auth token.
+  final SyncSession? remoteSession;
 
   @override
   State<MediaViewerScreen> createState() => _MediaViewerScreenState();
@@ -59,7 +64,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
             itemBuilder: (context, index) {
               final current = widget.items[index];
               return current.isVideo
-                  ? _VideoMediaPage(item: current)
+                  ? _VideoMediaPage(item: current, remoteSession: widget.remoteSession)
                   : _ImageMediaPage(item: current);
             },
           ),
@@ -194,9 +199,10 @@ class _ImageMediaPageState extends State<_ImageMediaPage> {
 }
 
 class _VideoMediaPage extends StatefulWidget {
-  const _VideoMediaPage({required this.item});
+  const _VideoMediaPage({required this.item, this.remoteSession});
 
   final MediaItem item;
+  final SyncSession? remoteSession;
 
   @override
   State<_VideoMediaPage> createState() => _VideoMediaPageState();
@@ -215,15 +221,22 @@ class _VideoMediaPageState extends State<_VideoMediaPage> {
 
   Future<void> _initialize() async {
     try {
-      final storage = context.read<MediaProvider>().storage;
-      final path = widget.item.path.isNotEmpty
-          ? widget.item.path
-          : await storage.getFilePath(widget.item.id);
-      if (path == null || path.isEmpty) {
-        throw const FormatException('Video file is unavailable.');
+      VideoPlayerController controller;
+      if (widget.remoteSession != null) {
+        // Remote video streaming via network URL with auth token.
+        final url = 'http://${widget.remoteSession!.ip}:${widget.remoteSession!.port}/api/media/${Uri.encodeComponent(widget.item.id)}/raw?token=${widget.remoteSession!.token}';
+        controller = VideoPlayerController.networkUrl(Uri.parse(url));
+      } else {
+        // Local video playback.
+        final storage = context.read<MediaProvider>().storage;
+        final path = widget.item.path.isNotEmpty
+            ? widget.item.path
+            : await storage.getFilePath(widget.item.id);
+        if (path == null || path.isEmpty) {
+          throw const FormatException('Video file is unavailable.');
+        }
+        controller = VideoPlayerController.file(File(path));
       }
-
-      final controller = VideoPlayerController.file(File(path));
       await controller.initialize();
       await controller.setLooping(false);
       if (!mounted) {

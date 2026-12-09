@@ -1,5 +1,6 @@
 // Phase 4 sync UI: Host Mode QR, Client Mode scanner/manual pairing, and the
-// remote device gallery with save / push / delete actions.
+// remote device gallery with save / push / delete actions. Phase 3 adds the
+// Photos & Videos tab with streaming video playback and resumable downloads.
 
 import 'dart:async';
 import 'dart:convert';
@@ -10,12 +11,16 @@ import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
+import 'package:snap_index/data/models/media_item.dart';
+import 'package:snap_index/data/models/remote_media_dto.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/sync_session.dart';
 import 'package:snap_index/services/ocr/url_extractor.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
+import 'package:snap_index/state/media_provider.dart';
 import 'package:snap_index/state/settings_provider.dart';
 import 'package:snap_index/state/sync_provider.dart';
+import 'package:snap_index/ui/screens/media_viewer_screen.dart';
 import 'package:snap_index/ui/screens/viewer_screen.dart';
 import 'package:snap_index/ui/widgets/tag_note_editor.dart';
 
@@ -40,12 +45,19 @@ class _SyncScreenState extends State<SyncScreen>
   MobileScannerController? _scannerController;
   bool _scannerActive = false;
 
+  // Screenshots tab
   List<RemoteScreenshotDto> _remoteItems = const [];
+  // Photos & Videos tab
+  List<RemoteMediaDto> _remoteMediaItems = const [];
   bool _loadingRemote = false;
   String? _remoteError;
   String _remoteQuery = '';
   String? _remoteCategory;
   String? _remoteApp;
+  // Current remote tab: 'screenshots' or 'gallery'
+  String _remoteTab = 'screenshots';
+  int _remoteMediaPage = 1;
+  bool _hasMoreMedia = true;
 
   @override
   void initState() {
@@ -199,19 +211,36 @@ class _SyncScreenState extends State<SyncScreen>
       _remoteError = null;
     });
     try {
-      final items = await sync.fetchRemoteScreenshots(
-        query: _remoteQuery,
-        category: _remoteCategory,
-        app: _remoteApp,
-      );
-      if (!mounted) return;
-      setState(() => _remoteItems = items);
+      if (_remoteTab == 'screenshots') {
+        final items = await sync.fetchRemoteScreenshots(
+          query: _remoteQuery,
+          category: _remoteCategory,
+          app: _remoteApp,
+        );
+        if (!mounted) return;
+        setState(() => _remoteItems = items);
+      } else {
+        final items = await sync.fetchRemoteMediaItems(tab: 'gallery', page: _remoteMediaPage);
+        if (!mounted) return;
+        if (_remoteMediaPage == 1) {
+          setState(() => _remoteMediaItems = items);
+        } else {
+          setState(() => _remoteMediaItems = [..._remoteMediaItems, ...items]);
+        }
+        _hasMoreMedia = items.length >= 50;
+      }
     } catch (error) {
       if (!mounted) return;
       setState(() => _remoteError = SyncProvider.friendlyError(error));
     } finally {
       if (mounted) setState(() => _loadingRemote = false);
     }
+  }
+
+  Future<void> _loadMoreMedia() async {
+    if (_loadingRemote || !_hasMoreMedia) return;
+    _remoteMediaPage++;
+    await _loadRemote();
   }
 
   Future<void> _reconnect() async {
@@ -819,14 +848,26 @@ class _SyncScreenState extends State<SyncScreen>
       );
     }
 
-    final apps = <String>{
-      for (final item in _remoteItems)
-        if (item.sourceApp.trim().isNotEmpty) item.sourceApp,
-    }.toList()
-      ..sort();
-    // Keep the selected value valid while a filtered result set is loading.
-    if (_remoteApp != null && !apps.contains(_remoteApp)) {
-      apps.insert(0, _remoteApp!);
+    // Build filter controls based on current tab.
+    final isScreenshotsTab = _remoteTab == 'screenshots';
+    final apps = <String>{};
+    if (isScreenshotsTab) {
+      for (final item in _remoteItems) {
+        final app = item.sourceApp.trim();
+        if (app.isNotEmpty) apps.add(app);
+      }
+    } else {
+      for (final item in _remoteMediaItems) {
+        final app = item.cameraModel.trim();
+        if (app.isNotEmpty) apps.add(app);
+      }
+    }
+    final sortedApps = apps.toList()..sort();
+    if (isScreenshotsTab && _remoteApp != null && !sortedApps.contains(_remoteApp)) {
+      apps.add(_remoteApp!);
+      sortedApps
+        ..clear()
+        ..addAll(apps);
     }
 
     return Column(
@@ -837,6 +878,7 @@ class _SyncScreenState extends State<SyncScreen>
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
             child: Column(
               children: [
+                // Tab switcher: Screenshots | Photos & Videos
                 Row(
                   children: [
                     const Icon(Icons.devices, size: 20),
@@ -844,10 +886,41 @@ class _SyncScreenState extends State<SyncScreen>
                     Expanded(
                       child: Text(
                         '${sync.remoteDevice ?? 'Remote Device'} · '
-                        '${sync.remoteCount} items',
+                        '${isScreenshotsTab ? sync.remoteCount : _remoteMediaItems.length} items',
                         style: Theme.of(context).textTheme.labelLarge,
                         overflow: TextOverflow.ellipsis,
                       ),
+                    ),
+                    const SizedBox(width: 8),
+                    ToggleButtons(
+                      isSelected: [
+                        _remoteTab == 'screenshots',
+                        _remoteTab == 'gallery',
+                      ],
+                      onPressed: (index) {
+                        setState(() {
+                          _remoteTab = index == 0 ? 'screenshots' : 'gallery';
+                          _remoteMediaPage = 1;
+                          _hasMoreMedia = true;
+                          _remoteQuery = '';
+                          _remoteCategory = null;
+                          _remoteApp = null;
+                        });
+                        unawaited(_loadRemote());
+                      },
+                      borderRadius: BorderRadius.circular(8),
+                      selectedColor: Theme.of(context).colorScheme.onPrimary,
+                      fillColor: Theme.of(context).colorScheme.primary,
+                      children: const [
+                        Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 16),
+                          child: Text('Screenshots'),
+                        ),
+                        Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 16),
+                          child: Text('Photos & Videos'),
+                        ),
+                      ],
                     ),
                     IconButton(
                       tooltip: 'Refresh',
@@ -856,99 +929,130 @@ class _SyncScreenState extends State<SyncScreen>
                           : () => unawaited(_loadRemote()),
                       icon: const Icon(Icons.refresh),
                     ),
-                    IconButton(
-                      tooltip: 'Push local screenshot',
-                      onPressed: _pushLocalScreenshot,
-                      icon: const Icon(Icons.upload_file),
-                    ),
-                  ],
-                ),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _searchController,
-                        decoration: const InputDecoration(
-                          isDense: true,
-                          prefixIcon: Icon(Icons.search),
-                          hintText: 'Search remote screenshots...',
-                          border: OutlineInputBorder(),
-                        ),
-                        onChanged: _onSearchChanged,
+                    if (isScreenshotsTab)
+                      IconButton(
+                        tooltip: 'Push local screenshot',
+                        onPressed: _pushLocalScreenshot,
+                        icon: const Icon(Icons.upload_file),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    DropdownButton<String>(
-                      value: _remoteCategory ?? 'All',
-                      items: const [
-                        DropdownMenuItem(value: 'All', child: Text('All')),
-                        DropdownMenuItem(
-                          value: 'Receipts',
-                          child: Text('Receipts'),
-                        ),
-                        DropdownMenuItem(
-                          value: 'Code & Links',
-                          child: Text('Code'),
-                        ),
-                        DropdownMenuItem(
-                          value: 'OTPs & Codes',
-                          child: Text('OTPs'),
-                        ),
-                        DropdownMenuItem(
-                          value: 'General',
-                          child: Text('General'),
-                        ),
-                      ],
-                      onChanged: (value) {
-                        setState(() {
-                          _remoteCategory =
-                              value == null || value == 'All' ? null : value;
-                        });
-                        unawaited(_loadRemote());
-                      },
-                    ),
                   ],
                 ),
-                if (apps.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: Row(
-                      children: [
-                        const Text('App:'),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: DropdownButton<String>(
-                            isExpanded: true,
-                            value: _remoteApp ?? 'All Apps',
-                            items: [
-                              const DropdownMenuItem(
-                                value: 'All Apps',
-                                child: Text('All Apps'),
-                              ),
-                              ...apps.map(
-                                (app) => DropdownMenuItem(
-                                  value: app,
-                                  child: Text(
-                                    app,
-                                    overflow: TextOverflow.ellipsis,
+                // Search and filters (only for Screenshots tab for now)
+                if (isScreenshotsTab) ...[
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _searchController,
+                          decoration: const InputDecoration(
+                            isDense: true,
+                            prefixIcon: Icon(Icons.search),
+                            hintText: 'Search remote screenshots...',
+                            border: OutlineInputBorder(),
+                          ),
+                          onChanged: _onSearchChanged,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      DropdownButton<String>(
+                        value: _remoteCategory ?? 'All',
+                        items: const [
+                          DropdownMenuItem(value: 'All', child: Text('All')),
+                          DropdownMenuItem(
+                            value: 'Receipts',
+                            child: Text('Receipts'),
+                          ),
+                          DropdownMenuItem(
+                            value: 'Code & Links',
+                            child: Text('Code'),
+                          ),
+                          DropdownMenuItem(
+                            value: 'OTPs & Codes',
+                            child: Text('OTPs'),
+                          ),
+                          DropdownMenuItem(
+                            value: 'General',
+                            child: Text('General'),
+                          ),
+                        ],
+                        onChanged: (value) {
+                          setState(() {
+                            _remoteCategory =
+                                value == null || value == 'All' ? null : value;
+                          });
+                          unawaited(_loadRemote());
+                        },
+                      ),
+                    ],
+                  ),
+                  if (apps.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Row(
+                        children: [
+                          const Text('App:'),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: DropdownButton<String>(
+                              isExpanded: true,
+                              value: _remoteApp ?? 'All Apps',
+                              items: [
+                                const DropdownMenuItem(
+                                  value: 'All Apps',
+                                  child: Text('All Apps'),
+                                ),
+                                ...apps.map(
+                                  (app) => DropdownMenuItem(
+                                    value: app,
+                                    child: Text(
+                                      app,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
                                   ),
                                 ),
-                              ),
-                            ],
-                            onChanged: (value) {
-                              setState(() {
-                                _remoteApp =
-                                    value == null || value == 'All Apps'
-                                        ? null
-                                        : value;
-                              });
-                              unawaited(_loadRemote());
-                            },
+                              ],
+                              onChanged: (value) {
+                                setState(() {
+                                  _remoteApp =
+                                      value == null || value == 'All Apps'
+                                          ? null
+                                          : value;
+                                });
+                                unawaited(_loadRemote());
+                              },
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
+                ] else ...[
+                  // Photos & Videos tab: simpler search
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _searchController,
+                          decoration: const InputDecoration(
+                            isDense: true,
+                            prefixIcon: Icon(Icons.search),
+                            hintText: 'Search remote photos & videos...',
+                            border: OutlineInputBorder(),
+                          ),
+                          onChanged: (value) {
+                            _remoteQuery = value;
+                            _searchDebounce?.cancel();
+                            _searchDebounce = Timer(
+                              const Duration(milliseconds: 300),
+                              () => unawaited(_loadRemote()),
+                            );
+                          },
+                        ),
+                      ),
+                    ],
                   ),
+                ],
               ],
             ),
           ),
@@ -966,44 +1070,141 @@ class _SyncScreenState extends State<SyncScreen>
             ),
           ),
         Expanded(
-          child: _loadingRemote && _remoteItems.isEmpty
-              ? const Center(child: CircularProgressIndicator())
-              : RefreshIndicator(
-                  onRefresh: _loadRemote,
-                  child: _remoteItems.isEmpty
-                      ? ListView(
-                          children: const [
-                            SizedBox(height: 80),
-                            Center(child: Text('No remote screenshots found.')),
-                          ],
-                        )
-                      : GridView.builder(
-                          padding: const EdgeInsets.all(12),
-                          physics: const AlwaysScrollableScrollPhysics(),
-                          gridDelegate:
-                              SliverGridDelegateWithFixedCrossAxisCount(
-                            crossAxisCount:
-                                MediaQuery.of(context).size.width < 600 ? 2 : 3,
-                            crossAxisSpacing: 10,
-                            mainAxisSpacing: 10,
-                            childAspectRatio: 0.72,
-                          ),
-                          itemCount: _remoteItems.length,
-                          itemBuilder: (context, index) {
-                            final item = _remoteItems[index];
-                            return _RemoteTile(
-                              item: item,
-                              thumbnailLoader: () =>
-                                  sync.fetchRemoteThumbnail(item.assetId),
-                              onView: () => _viewRemote(item),
-                              onSave: () => _saveRemote(item),
-                              onDelete: () => _deleteRemote(item),
-                            );
-                          },
-                        ),
-                ),
+          child: _buildRemoteGrid(sync),
         ),
       ],
+    );
+  }
+
+  Widget _buildRemoteGrid(SyncProvider sync) {
+    final isScreenshotsTab = _remoteTab == 'screenshots';
+    final items = isScreenshotsTab ? _remoteItems : _remoteMediaItems;
+    final isEmpty = items.isEmpty;
+
+    if (_loadingRemote && isEmpty) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    return RefreshIndicator(
+      onRefresh: () async {
+        _remoteMediaPage = 1;
+        _hasMoreMedia = true;
+        await _loadRemote();
+      },
+      child: isEmpty
+          ? ListView(
+              children: [
+                const SizedBox(height: 80),
+                Center(child: Text(isScreenshotsTab
+                    ? 'No remote screenshots found.'
+                    : 'No remote photos or videos found.')),
+              ],
+            )
+          : NotificationListener<ScrollNotification>(
+              onNotification: (notification) {
+                if (!_loadingRemote &&
+                    _hasMoreMedia &&
+                    !isScreenshotsTab &&
+                    notification.metrics.pixels >=
+                        notification.metrics.maxScrollExtent - 200) {
+                  unawaited(_loadMoreMedia());
+                }
+                return false;
+              },
+              child: GridView.builder(
+                padding: const EdgeInsets.all(12),
+                physics: const AlwaysScrollableScrollPhysics(),
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount:
+                      MediaQuery.of(context).size.width < 600 ? 2 : 3,
+                  crossAxisSpacing: 10,
+                  mainAxisSpacing: 10,
+                  childAspectRatio: 0.72,
+                ),
+                itemCount: items.length + (_hasMoreMedia && !isScreenshotsTab ? 1 : 0),
+                itemBuilder: (context, index) {
+                  if (index >= items.length) {
+                    return const Center(child: CircularProgressIndicator());
+                  }
+                  if (isScreenshotsTab) {
+                    final item = items[index] as RemoteScreenshotDto;
+                    return _RemoteTile(
+                      item: item,
+                      thumbnailLoader: () =>
+                          sync.fetchRemoteThumbnail(item.assetId),
+                      onView: () => _viewRemote(item),
+                      onSave: () => _saveRemote(item),
+                      onDelete: () => _deleteRemote(item),
+                    );
+                  } else {
+                    final item = items[index] as RemoteMediaDto;
+                    return _RemoteMediaTile(
+                      item: item,
+                      thumbnailLoader: () =>
+                          sync.fetchRemoteMediaThumbnail(item.id),
+                      onView: () => _viewRemoteMedia(item),
+                      onSave: () => _saveRemoteMedia(item),
+                    );
+                  }
+                },
+              ),
+            ),
+    );
+  }
+
+  // Methods for Photos & Videos tab
+  Future<void> _viewRemoteMedia(RemoteMediaDto item) async {
+    final sync = context.read<SyncProvider>();
+    final index = _remoteMediaItems.indexWhere(
+      (remote) => remote.id == item.id,
+    );
+    final items = List<MediaItem>.from(_remoteMediaItems.map((m) => m.toMediaItem()));
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => MediaViewerScreen(
+          items: items,
+          initialIndex: index < 0 ? 0 : index,
+          remoteSession: sync.remoteSession,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _saveRemoteMedia(RemoteMediaDto item) async {
+    final sync = context.read<SyncProvider>();
+    try {
+      final saved = await sync.saveRemoteMedia(item);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Saved ${item.isVideo ? 'video' : 'photo'} to this device'),
+          action: SnackBarAction(
+            label: 'View',
+            onPressed: () => _openSavedMedia(saved),
+          ),
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        _showMessage('Save failed: ${SyncProvider.friendlyError(error)}');
+      }
+    }
+  }
+
+  void _openSavedMedia(MediaItem saved) {
+    if (!mounted) return;
+    final local = context.read<MediaProvider>();
+    final index =
+        local.items.indexWhere((item) => item.id == saved.id);
+    final items = index >= 0 ? local.items : <MediaItem>[saved];
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => MediaViewerScreen(
+          initialIndex: index >= 0 ? index : 0,
+          items: items,
+        ),
+      ),
     );
   }
 
@@ -1121,6 +1322,159 @@ class _RemoteTileState extends State<_RemoteTile> {
         ],
       ),
     );
+  }
+}
+
+/// Grid tile for remote media items (photos & videos) with download action.
+class _RemoteMediaTile extends StatefulWidget {
+  const _RemoteMediaTile({
+    required this.item,
+    required this.thumbnailLoader,
+    required this.onView,
+    required this.onSave,
+  });
+
+  final RemoteMediaDto item;
+  final Future<Uint8List> Function() thumbnailLoader;
+  final VoidCallback onView;
+  final VoidCallback onSave;
+
+  @override
+  State<_RemoteMediaTile> createState() => _RemoteMediaTileState();
+}
+
+class _RemoteMediaTileState extends State<_RemoteMediaTile> {
+  late Future<Uint8List> _thumbnail;
+
+  @override
+  void initState() {
+    super.initState();
+    _thumbnail = widget.thumbnailLoader();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: InkWell(
+              onTap: widget.onView,
+              child: FutureBuilder<Uint8List>(
+                future: _thumbnail,
+                builder: (context, snapshot) {
+                  if (snapshot.connectionState != ConnectionState.done) {
+                    return const Center(child: CircularProgressIndicator());
+                  }
+                  final bytes = snapshot.data;
+                  if (bytes == null || bytes.isEmpty) {
+                    return Center(
+                      child: Icon(
+                        widget.item.isVideo
+                            ? Icons.movie_outlined
+                            : Icons.broken_image,
+                        size: 48,
+                        color: Colors.grey,
+                      ),
+                    );
+                  }
+                  return Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Image.memory(
+                        bytes,
+                        fit: BoxFit.cover,
+                        gaplessPlayback: true,
+                      ),
+                      if (widget.item.isVideo)
+                        const Center(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: Colors.black45,
+                              shape: BoxShape.circle,
+                            ),
+                            child: Padding(
+                              padding: EdgeInsets.all(6),
+                              child: Icon(
+                                Icons.play_arrow,
+                                color: Colors.white,
+                                size: 26,
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (widget.item.isVideo && widget.item.durationMs > 0)
+                        Positioned(
+                          left: 6,
+                          bottom: 6,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withOpacity(0.72),
+                              borderRadius: BorderRadius.circular(7),
+                            ),
+                            child: Text(
+                              _formatDuration(widget.item.durationMs),
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 4, 4, 4),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    widget.item.isVideo
+                        ? 'Video'
+                        : (widget.item.cameraModel.isNotEmpty
+                            ? widget.item.cameraModel
+                            : 'Photo'),
+                    style: Theme.of(context).textTheme.labelSmall,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Save to this device',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.download, size: 20),
+                  onPressed: widget.onSave,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _formatDuration(int durationMs) {
+    if (durationMs <= 0) return '▶';
+    final totalSeconds = (durationMs / 1000).round();
+    final hours = totalSeconds ~/ 3600;
+    final minutes = (totalSeconds % 3600) ~/ 60;
+    final seconds = totalSeconds % 60;
+    final twoDigitSeconds = seconds.toString().padLeft(2, '0');
+    if (hours > 0) {
+      final twoDigitMinutes = minutes.toString().padLeft(2, '0');
+      return '▶ $hours:$twoDigitMinutes:$twoDigitSeconds';
+    }
+    return '▶ $minutes:$twoDigitSeconds';
   }
 }
 

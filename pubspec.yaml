@@ -48,6 +48,8 @@ dependencies:
   # keeps its existing gallery/ML Kit flow untouched.
   super_clipboard: ^0.8.24
   super_drag_and_drop: ^0.8.24
+  # SHA-256 for lossless transfer verification (Phase 3).
+  crypto: ^3.0.5
 
 dev_dependencies:
   flutter_test:

@@ -4,6 +4,7 @@
 // OCR-first screenshots permission/indexing path is not changed. Adapters here
 // enumerate both images and videos and never invoke ML Kit.
 
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'screenshot_storage.dart';
@@ -61,6 +62,24 @@ abstract class MediaStorage {
 
   /// Resolve a local path for video playback.
   Future<String?> getFilePath(String id);
+
+  /// Import image/video bytes into the platform media gallery/folder.
+  /// Used by LAN sync for "Save to This Device".
+  Future<StorageMedia?> importMedia(
+    Uint8List bytes, {
+    required String fileName,
+    String? title,
+    bool isVideo = false,
+  });
+
+  /// Import image/video from an existing file on disk (avoids full-file RAM buffering).
+  /// Used by LAN sync for large video downloads.
+  Future<StorageMedia?> importMediaFromFile(
+    File sourceFile, {
+    required String fileName,
+    String? title,
+    bool isVideo = false,
+  });
 
   /// Delete a media item from platform storage. Returns true when deleted.
   Future<bool> delete(String id);

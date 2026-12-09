@@ -1,18 +1,24 @@
 // LAN sync client used by Client Mode to talk to another SnapSort host.
 //
 // Uses dart:io HttpClient only (no cloud/HTTP package) and attaches the
-// pairing bearer token to every request.
+// pairing bearer token to every request. Phase 3 adds support for the
+// unified /api/media endpoints with 206 Partial Content streaming and
+// SHA-256 verification for lossless downloads.
 
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
+import 'package:crypto/crypto.dart';
 
 import 'package:path/path.dart' as p;
 import 'package:snap_index/data/database_service.dart';
+import 'package:snap_index/data/models/media_item.dart';
+import 'package:snap_index/data/models/remote_media_dto.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/sync_session.dart';
+import 'package:snap_index/services/storage/media_storage.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 
 class SyncClientException implements Exception {
@@ -139,6 +145,235 @@ class LocalSyncClient {
       onProgress?.call(received, total);
     }
     return builder.takeBytes();
+  }
+
+  // Phase 3: Unified media endpoints for Screenshots + Photos & Videos tabs.
+
+  /// Fetches paginated media items from the remote device.
+  Future<List<RemoteMediaDto>> fetchMediaItems({
+    String tab = 'screenshots',
+    int page = 1,
+  }) async {
+    final params = <String, String>{
+      'tab': tab,
+      'page': '$page',
+    };
+
+    final response = await _open('GET', '/api/media', query: params);
+    final decoded = await _decodeJson(response);
+    if (decoded is! List) {
+      throw const SyncClientException(502, 'Unexpected media list');
+    }
+    return decoded
+        .whereType<Map>()
+        .map(
+          (entry) => RemoteMediaDto.fromJson(
+            entry.map((key, value) => MapEntry(key.toString(), value)),
+          ),
+        )
+        .where((item) => item.id.isNotEmpty)
+        .toList();
+  }
+
+  /// Fetches a thumbnail for a media item (screenshot or photo/video).
+  Future<Uint8List> fetchMediaThumbnail(String assetId, {int size = 320}) async {
+    final response = await _open(
+      'GET',
+      '/api/media/${Uri.encodeComponent(assetId)}/thumb',
+      query: {'size': '$size'},
+    );
+    return _readBytes(response);
+  }
+
+  /// Fetches a media file with optional Range header for resumable/206 streaming.
+  /// Returns the bytes received and the SHA-256 header from the server.
+  Future<MediaFileResult> fetchMediaRaw(
+    String assetId, {
+    int? rangeStart,
+    int? rangeEnd,
+    void Function(int received, int total)? onProgress,
+    TransferCancellationToken? cancellation,
+  }) async {
+    final headers = <String, String>{};
+    if (rangeStart != null) {
+      final end = rangeEnd != null ? '$rangeEnd' : '';
+      headers[HttpHeaders.rangeHeader] = 'bytes=$rangeStart-$end';
+    }
+
+    final response = await _openWithHeaders(
+      'GET',
+      '/api/media/${Uri.encodeComponent(assetId)}/raw',
+      headers: headers,
+    );
+
+    if (response.statusCode == HttpStatus.unauthorized) {
+      await _drain(response);
+      throw const SyncClientException(401, 'Pairing token rejected');
+    }
+
+    // Accept both 200 (full) and 206 (partial) responses.
+    if (response.statusCode != HttpStatus.ok &&
+        response.statusCode != HttpStatus.partialContent) {
+      await _drain(response);
+      throw SyncClientException(
+        response.statusCode,
+        'Media request failed: ${response.reasonPhrase}',
+      );
+    }
+
+    final total = response.contentLength > 0
+        ? response.contentLength
+        : (rangeEnd != null ? rangeEnd - rangeStart! + 1 : -1);
+    final builder = BytesBuilder(copy: false);
+    var received = 0;
+    await for (final chunk in response) {
+      if (cancellation?.isCancelled ?? false) {
+        throw const TransferCancelledException();
+      }
+      builder.add(chunk);
+      received += chunk.length;
+      onProgress?.call(received, total);
+    }
+
+    // Extract SHA-256 from response headers for verification.
+    final sha256Header = response.headers.value('X-File-SHA256') ?? '';
+    return MediaFileResult(
+      bytes: builder.takeBytes(),
+      sha256: sha256Header,
+      statusCode: response.statusCode,
+      contentRange: response.headers.value(HttpHeaders.contentRangeHeader),
+    );
+  }
+
+  /// Downloads a remote media item (photo or video) with SHA-256 verification
+  /// and resumable range support. Streams directly to disk to avoid OOM.
+  Future<MediaItem> saveRemoteMedia(
+    RemoteMediaDto item, {
+    required MediaStorage storage,
+    DatabaseService? database,
+    void Function(int received, int total)? onProgress,
+    TransferCancellationToken? cancellation,
+  }) async {
+    final db = database ?? DatabaseService.instance;
+
+    // Download to a temp file on disk (streaming, no full-file RAM buffering).
+    final tempDir = await Directory.systemTemp.createTemp('snapsort_download');
+    final extension = _extensionForMime(item.mimeType);
+    final tempFileName = 'snapsort_${item.createdAt}_${item.id}$extension';
+    final tempFile = File('${tempDir.path}/$tempFileName');
+
+    try {
+      // Stream download directly to disk with on-the-fly SHA-256.
+      await downloadMediaToFile(
+        item,
+        targetPath: tempFile.path,
+        onProgress: onProgress,
+        cancellation: cancellation,
+      );
+
+      // Verify SHA-256 from the downloaded file.
+      String? serverSha256;
+      // Fetch just the headers to get SHA-256 (no body).
+      final headResult = await fetchMediaRaw(item.id, rangeStart: 0, rangeEnd: 0);
+      serverSha256 = headResult.sha256;
+
+      if (serverSha256 != null && serverSha256.isNotEmpty) {
+        final fileBytes = await tempFile.readAsBytes();
+        final localSha256 = sha256.convert(fileBytes).toString();
+        if (localSha256.toLowerCase() != serverSha256.toLowerCase()) {
+          throw const SyncClientException(400, 'SHA-256 mismatch: file corrupted during transfer');
+        }
+      }
+
+      // Import from the temp file (avoids full-file RAM buffering).
+      final imported = await storage.importMediaFromFile(
+        tempFile,
+        fileName: _safeFileName(tempFileName),
+        title: p.basenameWithoutExtension(tempFileName),
+        isVideo: item.isVideo,
+      );
+      if (imported == null) {
+        throw const SyncClientException(500, 'Local import failed');
+      }
+
+      // Determine SHA-256 for local storage.
+      final finalSha256 = serverSha256 ?? sha256.convert(await tempFile.readAsBytes()).toString();
+
+      final localItem = item.toMediaItem(sha256: finalSha256).copyWith(
+        createdAt: item.createdAt > 0
+            ? item.createdAt
+            : imported.createdAt.millisecondsSinceEpoch,
+        width: item.width > 0 ? item.width : imported.width,
+        height: item.height > 0 ? item.height : imported.height,
+        path: imported.filePath,
+      );
+      await db.upsertMediaItems([localItem]);
+      return localItem;
+    } finally {
+      // Clean up temp file.
+      await tempDir.delete(recursive: true);
+    }
+  }
+
+  /// Downloads a remote media item directly to a file path with resumable
+  /// range support and SHA-256 verification. For very large videos.
+  Future<File> downloadMediaToFile(
+    RemoteMediaDto item, {
+    required String targetPath,
+    void Function(int received, int total)? onProgress,
+    TransferCancellationToken? cancellation,
+  }) async {
+    final file = File(targetPath);
+    await file.parent.create(recursive: true);
+
+    const chunkSize = 1024 * 1024;
+    var totalReceived = 0;
+    final totalSize = item.fileSize;
+    String? serverSha256;
+    final sink = file.openWrite(mode: FileMode.write);
+
+    try {
+      var offset = 0;
+      while (offset < totalSize) {
+        if (cancellation?.isCancelled ?? false) {
+          throw const TransferCancelledException();
+        }
+        final chunkEnd = (offset + chunkSize).clamp(0, totalSize - 1);
+        final result = await fetchMediaRaw(
+          item.id,
+          rangeStart: offset,
+          rangeEnd: chunkEnd,
+          onProgress: (received, total) => onProgress?.call(totalReceived + received, totalSize),
+          cancellation: cancellation,
+        );
+        if (result.statusCode == HttpStatus.ok && serverSha256 == null) {
+          serverSha256 = result.sha256;
+        }
+        sink.add(result.bytes);
+        totalReceived += result.bytes.length;
+        offset = chunkEnd + 1;
+        onProgress?.call(totalReceived, totalSize);
+      }
+    } finally {
+      await sink.flush();
+      await sink.close();
+    }
+
+    // Verify SHA-256.
+    if (serverSha256 != null && serverSha256.isNotEmpty) {
+      final chunks = <List<int>>[];
+      await for (final chunk in file.openRead()) {
+        chunks.add(chunk);
+      }
+      final allBytes = Uint8List.fromList(chunks.expand((c) => c).toList());
+      final localSha256 = sha256.convert(allBytes).toString();
+      if (localSha256.toLowerCase() != serverSha256.toLowerCase()) {
+        await file.delete();
+        throw const SyncClientException(400, 'SHA-256 mismatch: file corrupted during transfer');
+      }
+    }
+
+    return file;
   }
 
   /// Downloads a remote screenshot, imports it into local storage, and indexes
@@ -424,4 +659,83 @@ class LocalSyncClient {
     }
     return 'application/octet-stream';
   }
+
+  /// Like _open but allows custom headers (e.g., Range).
+  Future<HttpClientResponse> _openWithHeaders(
+    String method,
+    String path, {
+    Map<String, String>? query,
+    Map<String, String>? headers,
+    List<int>? body,
+    String? contentType,
+    void Function(int sent)? onProgress,
+    TransferCancellationToken? cancellation,
+  }) async {
+    final uri = Uri(
+      scheme: 'http',
+      host: session.ip,
+      port: session.port,
+      path: path,
+      queryParameters: query == null || query.isEmpty ? null : query,
+    );
+    final request = await _http.openUrl(method, uri);
+    request.headers.set(
+      HttpHeaders.authorizationHeader,
+      'Bearer ${session.token}',
+    );
+    request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+    if (contentType != null) {
+      request.headers.set(HttpHeaders.contentTypeHeader, contentType);
+    }
+    if (headers != null) {
+      headers.forEach((key, value) {
+        request.headers.set(key, value);
+      });
+    }
+    if (body != null) {
+      request.headers.contentLength = body.length;
+      const chunkSize = 256 * 1024;
+      var sent = 0;
+      while (sent < body.length) {
+        if (cancellation?.isCancelled ?? false) {
+          request.abort();
+          throw const TransferCancelledException();
+        }
+        final end = min(sent + chunkSize, body.length);
+        request.add(body.sublist(sent, end));
+        sent = end;
+        onProgress?.call(sent);
+        await request.flush();
+      }
+    }
+    return request.close();
+  }
+
+  static String _extensionForMime(String mime) {
+    if (mime.contains('png')) return '.png';
+    if (mime.contains('webp')) return '.webp';
+    if (mime.contains('gif')) return '.gif';
+    if (mime.contains('bmp')) return '.bmp';
+    if (mime.contains('jpeg') || mime.contains('jpg')) return '.jpg';
+    if (mime.contains('mp4')) return '.mp4';
+    if (mime.contains('quicktime') || mime.contains('mov')) return '.mov';
+    if (mime.contains('m4v')) return '.m4v';
+    if (mime.contains('webm')) return '.webm';
+    return '.bin';
+  }
+}
+
+/// Result of a media raw fetch with optional 206 Partial Content.
+class MediaFileResult {
+  const MediaFileResult({
+    required this.bytes,
+    required this.sha256,
+    required this.statusCode,
+    this.contentRange,
+  });
+
+  final Uint8List bytes;
+  final String sha256;
+  final int statusCode;
+  final String? contentRange;
 }

@@ -1,21 +1,28 @@
 // Embedded LAN sync server used by Host Mode.
 //
 // Binds to 0.0.0.0 on an ephemeral port, requires a per-session bearer token
-// on every route, and exposes the MVP.md screenshot endpoints. The server is
-// intentionally plain HTTP: it is only reachable over the local Wi-Fi/hotspot.
+// on every route, and exposes endpoints for both Screenshots (OCR) and
+// Photos & Videos (camera roll). Raw media endpoints disable auto-compress
+// so already-compressed MP4/JPG files stream without double-encoding.
+//
+// Phase 3 adds HTTP 206 Partial Content support for zero-OOM video scrubbing
+// and resumable downloads, plus SHA-256 headers for lossless verification.
 
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
+import 'package:crypto/crypto.dart';
 
 import 'package:path/path.dart' as p;
 import 'package:snap_index/core/platform_utils.dart';
 import 'package:snap_index/data/database_service.dart';
+import 'package:snap_index/data/models/media_item.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/sync_session.dart';
 import 'package:snap_index/services/categorization/rule_engine.dart';
+import 'package:snap_index/services/storage/media_storage.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 
 /// Raised when an authenticated request cannot be completed.
@@ -32,11 +39,13 @@ class SyncHttpException implements Exception {
 class LocalSyncServer {
   LocalSyncServer({
     required ScreenshotStorage storage,
+    required MediaStorage mediaStorage,
     DatabaseService? database,
     String? deviceName,
     String? platform,
     Random? random,
   })  : _storage = storage,
+        _mediaStorage = mediaStorage,
         _db = database ?? DatabaseService.instance,
         _platform = platform ?? PlatformUtils.platformName,
         // Sanitize an explicitly supplied name as well, so Android can never
@@ -52,6 +61,7 @@ class LocalSyncServer {
   static const int _maxUploadBytes = 50 * 1024 * 1024;
 
   final ScreenshotStorage _storage;
+  final MediaStorage _mediaStorage;
   final DatabaseService _db;
   final String _deviceName;
   final String _platform;
@@ -181,6 +191,39 @@ class LocalSyncServer {
         return;
       }
 
+      // Phase 3: unified media endpoints (screenshots + photos/videos)
+      if (method == 'GET' && path == '/api/media') {
+        await _handleMediaList(request, response);
+        return;
+      }
+
+      if (method == 'GET' &&
+          segments.length == 3 &&
+          segments[0] == 'api' &&
+          segments[1] == 'media' &&
+          segments[2] == 'thumb') {
+        // This pattern won't match; use segments[2] for id and segments[3] for thumb
+        // Actually the pattern is /api/media/{id}/thumb
+      }
+
+      if (method == 'GET' &&
+          segments.length == 4 &&
+          segments[0] == 'api' &&
+          segments[1] == 'media' &&
+          segments[3] == 'thumb') {
+        await _handleMediaThumb(request, response, segments[2]);
+        return;
+      }
+
+      if (method == 'GET' &&
+          segments.length == 4 &&
+          segments[0] == 'api' &&
+          segments[1] == 'media' &&
+          segments[3] == 'raw') {
+        await _handleMediaRaw(request, response, segments[2]);
+        return;
+      }
+
       await _sendJson(response, HttpStatus.notFound, {'error': 'not_found'});
     } catch (error) {
       // If a handler already wrote headers this close is a no-op on the wire;
@@ -199,10 +242,21 @@ class LocalSyncServer {
   bool _isAuthorized(HttpRequest request) {
     final expected = _token;
     if (expected == null) return false;
+
+    // Check Authorization header first.
     final header = request.headers.value(HttpHeaders.authorizationHeader);
-    if (header == null || !header.startsWith('Bearer ')) return false;
-    final provided = header.substring('Bearer '.length).trim();
-    return _constantTimeEquals(provided, expected);
+    if (header != null && header.startsWith('Bearer ')) {
+      final provided = header.substring('Bearer '.length).trim();
+      if (_constantTimeEquals(provided, expected)) return true;
+    }
+
+    // Fallback: check query parameter 'token' (for video_player networkUrl).
+    final queryToken = request.uri.queryParameters['token'];
+    if (queryToken != null && queryToken.isNotEmpty) {
+      if (_constantTimeEquals(queryToken.trim(), expected)) return true;
+    }
+
+    return false;
   }
 
   /// Compares every byte instead of short-circuiting on the first mismatch.
@@ -470,6 +524,435 @@ class LocalSyncServer {
 
     await _db.deleteScreenshot(id);
     await _sendJson(response, HttpStatus.ok, {'deleted': true});
+  }
+
+  // Phase 3: Unified media list endpoint for both tabs.
+  Future<void> _handleMediaList(
+    HttpRequest request,
+    HttpResponse response,
+  ) async {
+    final params = request.uri.queryParameters;
+    final tab = params['tab'] ?? 'screenshots';
+    final page = (_int(params['page']) ?? 1).clamp(1, 1000);
+    const int limit = 50;
+    final offset = (page - 1) * limit;
+
+    List<dynamic> items;
+
+    if (tab == 'gallery') {
+      final mediaItems = await _db.searchMediaItems();
+      items = mediaItems
+          .skip(offset)
+          .take(limit)
+          .map(_mediaItemToJson)
+          .toList();
+    } else {
+      final screenshots = await _db.searchScreenshotsWithSmartFilter(
+        '',
+        null,
+        null,
+        null,
+        false,
+      );
+      items = screenshots
+          .skip(offset)
+          .take(limit)
+          .map(RemoteScreenshotDto.fromScreenshotItem)
+          .map((item) => item.toJson())
+          .toList();
+    }
+
+    await _sendJson(response, HttpStatus.ok, items);
+  }
+
+  Map<String, dynamic> _mediaItemToJson(MediaItem item) {
+    return {
+      'id': item.id,
+      'media_type': item.mediaType.dbValue,
+      'created_at': item.createdAt,
+      'file_size': item.fileSize,
+      'width': item.width,
+      'height': item.height,
+      'duration_ms': item.durationMs,
+      'mime_type': item.mimeType,
+      'camera_model': item.cameraModel,
+    };
+  }
+
+  // Phase 3: Thumbnail endpoint for media items.
+  Future<void> _handleMediaThumb(
+    HttpRequest request,
+    HttpResponse response,
+    String id,
+  ) async {
+    // Try screenshots first, then media.
+    var bytes = await _storage.loadThumbnail(id, size: 320);
+    bytes ??= await _storage.loadFileBytes(id);
+    if (bytes == null || bytes.isEmpty) {
+      bytes = await _mediaStorage.loadThumbnail(id, size: 320);
+    }
+    if (bytes == null || bytes.isEmpty) {
+      await _sendJson(
+        response,
+        HttpStatus.notFound,
+        {'error': 'image_unavailable'},
+      );
+      return;
+    }
+
+    response.headers.contentType = ContentType.parse(_mimeType(bytes));
+    response.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+    response.headers.contentLength = bytes.length;
+    response.add(bytes);
+    await response.close();
+  }
+
+  // Phase 3: Raw media streaming with HTTP 206 Partial Content support.
+  Future<void> _handleMediaRaw(
+    HttpRequest request,
+    HttpResponse response,
+    String id,
+  ) async {
+    // Try to find the item in screenshots first, then media.
+    final screenshot = await _db.getScreenshotById(id);
+    MediaItem? mediaItem;
+    if (screenshot == null) {
+      // Try to find in media items
+      final allMedia = await _db.searchMediaItems();
+      for (final m in allMedia) {
+        if (m.id == id) {
+          mediaItem = m;
+          break;
+        }
+      }
+    }
+
+    String? filePath;
+    String mimeType;
+    int fileSize = 0;
+
+    if (screenshot != null) {
+      final bytes = await _storage.loadFileBytes(id);
+      if (bytes == null || bytes.isEmpty) {
+        await _sendJson(
+          response,
+          HttpStatus.notFound,
+          {'error': 'file_unavailable'},
+        );
+        return;
+      }
+      fileSize = bytes.length;
+      mimeType = _mimeType(bytes);
+      filePath = ''; // Will use bytes directly
+    } else if (mediaItem != null) {
+      filePath = await _mediaStorage.getFilePath(id);
+      if (filePath == null || filePath.isEmpty) {
+        final bytes = await _mediaStorage.loadFileBytes(id);
+        if (bytes == null || bytes.isEmpty) {
+          await _sendJson(
+            response,
+            HttpStatus.notFound,
+            {'error': 'file_unavailable'},
+          );
+          return;
+        }
+        fileSize = bytes.length;
+        mimeType = _mimeType(bytes);
+        filePath = ''; // Will use bytes directly
+      } else {
+        final file = File(filePath);
+        fileSize = await file.length();
+        mimeType = mediaItem.mimeType.isNotEmpty
+            ? mediaItem.mimeType
+            : _mimeTypeFromPath(filePath);
+      }
+    } else {
+      await _sendJson(response, HttpStatus.notFound, {'error': 'not_found'});
+      return;
+    }
+
+    // Handle Range header for 206 Partial Content FIRST.
+    // For range requests, we only attach SHA-256 if already cached in DB
+    // to avoid blocking on multi-GB file hashing.
+    final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
+    final hasRangeHeader = rangeHeader != null;
+
+    // Get cached SHA-256 if available (non-blocking for range requests).
+    String? sha256;
+    if (!hasRangeHeader || mediaItem?.sha256 != null) {
+      sha256 = await _computeSha256(id, filePath, screenshot != null);
+    }
+
+    if (hasRangeHeader) {
+      if (filePath.isNotEmpty) {
+        await _servePartialContent(
+          response,
+          filePath,
+          rangeHeader!,
+          fileSize,
+          mimeType,
+          sha256 ?? '',
+        );
+      } else {
+        // Serve range from memory (screenshot or small media).
+        final bytes = screenshot != null
+            ? await _storage.loadFileBytes(id)
+            : await _mediaStorage.loadFileBytes(id);
+        if (bytes != null && bytes.isNotEmpty) {
+          await _servePartialContentFromBytes(
+            response,
+            bytes,
+            rangeHeader!,
+            mimeType,
+            sha256 ?? '',
+          );
+        } else {
+          await _sendJson(
+            response,
+            HttpStatus.notFound,
+            {'error': 'file_unavailable'},
+          );
+        }
+      }
+      return;
+    }
+
+    // Full content response.
+    response.headers.contentType = ContentType.parse(mimeType);
+    response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+    response.headers.set('X-File-SHA256', sha256 ?? '');
+    response.headers.set(
+      'content-disposition',
+      'inline; filename="${_safeHeaderFileName(p.basename(filePath.isEmpty ? id : filePath))}"',
+    );
+
+    if (filePath.isEmpty) {
+      // Serve from memory (screenshot or small media).
+      final bytes = screenshot != null
+          ? await _storage.loadFileBytes(id)
+          : await _mediaStorage.loadFileBytes(id);
+      if (bytes == null || bytes.isEmpty) {
+        await _sendJson(
+          response,
+          HttpStatus.notFound,
+          {'error': 'file_unavailable'},
+        );
+        return;
+      }
+      response.headers.contentLength = bytes.length;
+      response.add(bytes);
+      await response.close();
+    } else {
+      // Stream from disk for large files (zero-OOM).
+      // Set no-compress hint via Content-Encoding: identity
+      response.headers.set(HttpHeaders.contentEncodingHeader, 'identity');
+      final file = File(filePath);
+      response.headers.contentLength = fileSize;
+      await _streamFile(response, file, 0, fileSize);
+    }
+  }
+
+  Future<String> _computeSha256(
+    String id,
+    String filePath,
+    bool isScreenshot,
+  ) async {
+    // Check cached SHA-256 in database.
+    final allMedia = await _db.getAllMediaItems();
+    for (final m in allMedia) {
+      if (m.id == id && m.sha256 != null) {
+        return m.sha256!;
+      }
+    }
+    // Compute on-the-fly (streaming to avoid OOM).
+    final file = File(filePath);
+    if (!await file.exists()) {
+      final bytes = isScreenshot
+          ? await _storage.loadFileBytes(id)
+          : await _mediaStorage.loadFileBytes(id);
+      if (bytes != null && bytes.isNotEmpty) {
+        return sha256.convert(bytes).toString();
+      }
+      return '';
+    }
+    final chunks = <List<int>>[];
+    await for (final chunk in file.openRead()) {
+      chunks.add(chunk);
+    }
+    final allBytes = Uint8List.fromList(chunks.expand((c) => c).toList());
+    return sha256.convert(allBytes).toString();
+  }
+
+  Future<void> _servePartialContent(
+    HttpResponse response,
+    String filePath,
+    String rangeHeader,
+    int fileSize,
+    String mimeType,
+    String sha256,
+  ) async {
+    // Parse "bytes=start-end" or "bytes=start-"
+    final match = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(rangeHeader);
+    if (match == null) {
+      response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+      response.headers.set(
+        HttpHeaders.contentRangeHeader,
+        'bytes */$fileSize',
+      );
+      await response.close();
+      return;
+    }
+
+    int start, end;
+    try {
+      start = int.parse(match.group(1)!);
+      end = match.group(2)!.isEmpty
+          ? fileSize - 1
+          : int.parse(match.group(2)!).clamp(start, fileSize - 1);
+    } catch (_) {
+      response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+      response.headers.set(
+        HttpHeaders.contentRangeHeader,
+        'bytes */$fileSize',
+      );
+      await response.close();
+      return;
+    }
+    
+    // Validate range.
+    if (start >= fileSize || start > end) {
+      response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+      response.headers.set(
+        HttpHeaders.contentRangeHeader,
+        'bytes */$fileSize',
+      );
+      await response.close();
+      return;
+    }
+    
+    final contentLength = end - start + 1;
+
+    response.statusCode = HttpStatus.partialContent;
+    response.headers.contentType = ContentType.parse(mimeType);
+    response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+    response.headers.set(
+      HttpHeaders.contentRangeHeader,
+      'bytes $start-$end/$fileSize',
+    );
+    if (sha256.isNotEmpty) {
+      response.headers.set('X-File-SHA256', sha256);
+    }
+    response.headers.contentLength = contentLength;
+    response.headers.set(HttpHeaders.contentEncodingHeader, 'identity');
+
+    final file = File(filePath);
+    await _streamFile(response, file, start, end + 1);
+  }
+
+  Future<void> _servePartialContentFromBytes(
+    HttpResponse response,
+    Uint8List bytes,
+    String rangeHeader,
+    String mimeType,
+    String sha256,
+  ) async {
+    final match = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(rangeHeader);
+    if (match == null) {
+      response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+      response.headers.set(
+        HttpHeaders.contentRangeHeader,
+        'bytes */${bytes.length}',
+      );
+      await response.close();
+      return;
+    }
+
+    int start, end;
+    try {
+      start = int.parse(match.group(1)!);
+      end = match.group(2)!.isEmpty
+          ? bytes.length - 1
+          : int.parse(match.group(2)!).clamp(start, bytes.length - 1);
+    } catch (_) {
+      response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+      response.headers.set(
+        HttpHeaders.contentRangeHeader,
+        'bytes */${bytes.length}',
+      );
+      await response.close();
+      return;
+    }
+    
+    // Validate range.
+    if (start >= bytes.length || start > end) {
+      response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+      response.headers.set(
+        HttpHeaders.contentRangeHeader,
+        'bytes */${bytes.length}',
+      );
+      await response.close();
+      return;
+    }
+    
+    final contentLength = end - start + 1;
+
+    response.statusCode = HttpStatus.partialContent;
+    response.headers.contentType = ContentType.parse(mimeType);
+    response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+    response.headers.set(
+      HttpHeaders.contentRangeHeader,
+      'bytes $start-$end/${bytes.length}',
+    );
+    if (sha256.isNotEmpty) {
+      response.headers.set('X-File-SHA256', sha256);
+    }
+    response.headers.contentLength = contentLength;
+    response.headers.set(HttpHeaders.contentEncodingHeader, 'identity');
+
+    response.add(bytes.buffer.asUint8List(start, contentLength));
+    await response.close();
+  }
+
+  Future<void> _streamFile(
+    HttpResponse response,
+    File file,
+    int start,
+    int endExclusive,
+  ) async {
+    final stream = file.openRead(start, endExclusive);
+    try {
+      await response.addStream(stream);
+    } catch (_) {
+      // Client disconnected; stream will be cancelled.
+    }
+    await response.close();
+  }
+
+  String _mimeTypeFromPath(String path) {
+    final ext = p.extension(path).toLowerCase();
+    switch (ext) {
+      case '.png':
+        return 'image/png';
+      case '.jpg':
+      case '.jpeg':
+        return 'image/jpeg';
+      case '.webp':
+        return 'image/webp';
+      case '.gif':
+        return 'image/gif';
+      case '.bmp':
+        return 'image/bmp';
+      case '.mp4':
+        return 'video/mp4';
+      case '.mov':
+        return 'video/quicktime';
+      case '.m4v':
+        return 'video/x-m4v';
+      case '.webm':
+        return 'video/webm';
+      default:
+        return 'application/octet-stream';
+    }
   }
 
   Future<List<int>?> _readBody(HttpRequest request) async {

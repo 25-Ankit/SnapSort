@@ -185,6 +185,85 @@ class WindowsMediaAdapter implements MediaStorage {
   }
 
   @override
+  Future<StorageMedia?> importMedia(
+    Uint8List bytes, {
+    required String fileName,
+    String? title,
+    bool isVideo = false,
+  }) async {
+    final targetDir = isVideo
+        ? Directory(p.join(_roots.firstWhere((r) => r.contains('Videos'), orElse: () => _roots.first), 'SnapSort'))
+        : Directory(p.join(_roots.firstWhere((r) => r.contains('Pictures'), orElse: () => _roots.first), 'SnapSort'));
+    await targetDir.create(recursive: true);
+    final file = File(p.join(targetDir.path, fileName));
+    try {
+      await file.writeAsBytes(bytes);
+      final stat = await file.stat();
+      int width = 0, height = 0, durationMs = 0;
+      if (!isVideo) {
+        final metadata = await _readImageMetadata(file);
+        width = metadata.$1;
+        height = metadata.$2;
+      } else {
+        durationMs = await readMp4DurationMs(file);
+      }
+      return StorageMedia(
+        id: file.path,
+        filePath: file.path,
+        isVideo: isVideo,
+        createdAt: stat.modified,
+        fileSize: bytes.length,
+        width: width,
+        height: height,
+        durationMs: durationMs,
+        mimeType: isVideo ? _videoMime(p.extension(fileName)) : _imageMime(p.extension(fileName)),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<StorageMedia?> importMediaFromFile(
+    File sourceFile, {
+    required String fileName,
+    String? title,
+    bool isVideo = false,
+  }) async {
+    final targetDir = isVideo
+        ? Directory(p.join(_roots.firstWhere((r) => r.contains('Videos'), orElse: () => _roots.first), 'SnapSort'))
+        : Directory(p.join(_roots.firstWhere((r) => r.contains('Pictures'), orElse: () => _roots.first), 'SnapSort'));
+    await targetDir.create(recursive: true);
+    final targetFile = File(p.join(targetDir.path, fileName));
+    try {
+      // Copy the file (sourceFile may be a temp file we own).
+      await sourceFile.copy(targetFile.path);
+      final stat = await targetFile.stat();
+      int width = 0, height = 0, durationMs = 0;
+      if (!isVideo) {
+        final metadata = await _readImageMetadata(targetFile);
+        width = metadata.$1;
+        height = metadata.$2;
+      } else {
+        durationMs = await readMp4DurationMs(targetFile);
+      }
+      return StorageMedia(
+        id: targetFile.path,
+        filePath: targetFile.path,
+        isVideo: isVideo,
+        createdAt: stat.modified,
+        fileSize: stat.size,
+        width: width,
+        height: height,
+        durationMs: durationMs,
+        mimeType: isVideo ? _videoMime(p.extension(fileName)) : _imageMime(p.extension(fileName)),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
   Future<void> dispose() async {
     _thumbnailCache.clear();
   }
