@@ -7,11 +7,15 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:snap_index/core/platform_utils.dart';
+import 'package:snap_index/core/theme.dart';
 
 class SettingsProvider extends ChangeNotifier {
-  SettingsProvider({SharedPreferences? preferences}) : _preferences = preferences;
+  SettingsProvider({SharedPreferences? preferences})
+      : _preferences = preferences;
 
   static const String _themeModeKey = 'snapsort.theme_mode';
+  static const String _themeColorPrefKey = 'snapsort.theme_color';
+  static const String _amoledDarkKey = 'snapsort.amoled_dark';
   static const String _gridColumnsKey = 'snapsort.grid_columns';
   static const String _pinchKey = 'snapsort.pinch_to_zoom';
   static const String _swipeKey = 'snapsort.swipe_drawer';
@@ -25,6 +29,8 @@ class SettingsProvider extends ChangeNotifier {
   bool _loaded = false;
 
   ThemeMode _themeMode = ThemeMode.system;
+  String _themeColorKey = AppTheme.defaultThemeColorKey;
+  bool _amoledDark = false;
   int _defaultGridColumns = 2;
   bool _pinchToZoomEnabled = true;
   bool _swipeDrawerEnabled = true;
@@ -36,6 +42,9 @@ class SettingsProvider extends ChangeNotifier {
 
   bool get isLoaded => _loaded;
   ThemeMode get themeMode => _themeMode;
+  String get themeColorKey => _themeColorKey;
+  ThemeAccent get themeAccent => AppTheme.accentForKey(_themeColorKey);
+  bool get amoledDark => _amoledDark;
   int get defaultGridColumns => _defaultGridColumns;
   bool get pinchToZoomEnabled => _pinchToZoomEnabled;
   bool get swipeDrawerEnabled => _swipeDrawerEnabled;
@@ -70,8 +79,13 @@ class SettingsProvider extends ChangeNotifier {
     final prefs = await _prefs();
 
     _themeMode = _decodeThemeMode(prefs.getString(_themeModeKey));
+    final storedAccent = prefs.getString(_themeColorPrefKey);
+    _themeColorKey = AppTheme.isKnownAccentKey(storedAccent)
+        ? storedAccent!
+        : AppTheme.defaultThemeColorKey;
+    _amoledDark = prefs.getBool(_amoledDarkKey) ?? false;
     _defaultGridColumns =
-        (prefs.getInt(_gridColumnsKey) ?? 2).clamp(2, 6).toInt();
+        (prefs.getInt(_gridColumnsKey) ?? 2).clamp(2, 5).toInt();
     _pinchToZoomEnabled = prefs.getBool(_pinchKey) ?? true;
     _swipeDrawerEnabled = prefs.getBool(_swipeKey) ?? true;
     _autoIndexNewScreenshots = prefs.getBool(_autoIndexKey) ?? true;
@@ -93,8 +107,25 @@ class SettingsProvider extends ChangeNotifier {
     await prefs.setString(_themeModeKey, mode.name);
   }
 
+  Future<void> setThemeColorKey(String key) async {
+    final next = AppTheme.accentForKey(key).key;
+    if (_themeColorKey == next) return;
+    _themeColorKey = next;
+    notifyListeners();
+    final prefs = await _prefs();
+    await prefs.setString(_themeColorPrefKey, next);
+  }
+
+  Future<void> setAmoledDark(bool enabled) async {
+    if (_amoledDark == enabled) return;
+    _amoledDark = enabled;
+    notifyListeners();
+    final prefs = await _prefs();
+    await prefs.setBool(_amoledDarkKey, enabled);
+  }
+
   Future<void> setDefaultGridColumns(int columns) async {
-    final next = columns.clamp(2, 6).toInt();
+    final next = columns.clamp(2, 5).toInt();
     if (_defaultGridColumns == next) return;
     _defaultGridColumns = next;
     notifyListeners();
@@ -144,9 +175,8 @@ class SettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setVoiceLocaleId(String? localeId) async {
-    final next = (localeId == null || localeId.trim().isEmpty)
-        ? null
-        : localeId.trim();
+    final next =
+        (localeId == null || localeId.trim().isEmpty) ? null : localeId.trim();
     if (_voiceLocaleId == next) return;
     _voiceLocaleId = next;
     notifyListeners();

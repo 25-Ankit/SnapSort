@@ -1,30 +1,62 @@
 // Photos & Videos tab: full camera roll metadata, lightweight filter chips,
 // and local image/video viewing. This screen never starts OCR.
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:snap_index/data/models/media_item.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 import 'package:snap_index/state/media_provider.dart';
+import 'package:snap_index/state/settings_provider.dart';
 import 'package:snap_index/ui/screens/media_viewer_screen.dart';
 import 'package:snap_index/ui/widgets/media_tile.dart';
 import 'package:snap_index/ui/widgets/permission_view.dart';
+import 'package:snap_index/ui/widgets/pinch_to_resize_grid.dart';
 
 class MediaScreen extends StatefulWidget {
-  const MediaScreen({super.key});
+  const MediaScreen({super.key, this.tabSwipeLock});
+
+  /// Shared lock that disables the outer tab PageView while a two-finger
+  /// pinch-to-resize gesture is active on the media grid.
+  final ValueNotifier<bool>? tabSwipeLock;
 
   @override
   State<MediaScreen> createState() => _MediaScreenState();
 }
 
-class _MediaScreenState extends State<MediaScreen> with WidgetsBindingObserver {
+class _MediaScreenState extends State<MediaScreen>
+    with WidgetsBindingObserver, AutomaticKeepAliveClientMixin<MediaScreen> {
   bool _initialized = false;
+  int _gridColumns = 2;
+  bool _columnsInitialized = false;
+  bool _pinchActive = false;
+
+  @override
+  bool get wantKeepAlive => true;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _initialize());
+  }
+
+  SettingsProvider? get _settings {
+    try {
+      return context.read<SettingsProvider>();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_columnsInitialized) {
+      _columnsInitialized = true;
+      _gridColumns = (_settings?.defaultGridColumns ?? 2).clamp(2, 5).toInt();
+    }
   }
 
   @override
@@ -43,7 +75,37 @@ class _MediaScreenState extends State<MediaScreen> with WidgetsBindingObserver {
   Future<void> _initialize() async {
     if (!mounted || _initialized) return;
     _initialized = true;
-    await context.read<MediaProvider>().initialize();
+    // Cached rows paint first; the device scan continues in the background.
+    await context.read<MediaProvider>().initialize(backgroundSync: true);
+  }
+
+  void _onGridColumnsChanged(int next) {
+    final clamped = next.clamp(2, 5).toInt();
+    if (clamped == _gridColumns) return;
+    setState(() => _gridColumns = clamped);
+    final settings = _settings;
+    if (settings != null) {
+      unawaited(settings.setDefaultGridColumns(clamped));
+    }
+  }
+
+  void _onPinchActiveChanged(bool active) {
+    if (_pinchActive == active) return;
+    _pinchActive = active;
+    widget.tabSwipeLock?.value = active;
+  }
+
+  Widget _wrapPinch(Widget child) {
+    return PinchToResizeGrid(
+      detectorKey: const Key('media-gallery-pinch-detector'),
+      columns: _gridColumns.clamp(2, 5).toInt(),
+      minColumns: 2,
+      maxColumns: 5,
+      enabled: _settings?.pinchToZoomEnabled ?? true,
+      onColumnsChanged: _onGridColumnsChanged,
+      onPinchActiveChanged: _onPinchActiveChanged,
+      child: child,
+    );
   }
 
   Future<void> _refreshPermissionOnResume() async {
@@ -78,6 +140,7 @@ class _MediaScreenState extends State<MediaScreen> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     return Consumer<MediaProvider>(
       builder: (context, provider, _) {
         return Scaffold(
@@ -87,7 +150,7 @@ class _MediaScreenState extends State<MediaScreen> with WidgetsBindingObserver {
               IconButton(
                 key: const Key('media-refresh-button'),
                 tooltip: 'Refresh media',
-                onPressed: provider.isLoading ? null : provider.refresh,
+                onPressed: provider.isIndexing ? null : provider.refresh,
                 icon: const Icon(Icons.refresh),
               ),
             ],
@@ -105,8 +168,8 @@ class _MediaScreenState extends State<MediaScreen> with WidgetsBindingObserver {
 
     if (!provider.hasPermission) {
       return PermissionView(
-        state: provider.permissionState ??
-            StoragePermissionStatus.notDetermined,
+        state:
+            provider.permissionState ?? StoragePermissionStatus.notDetermined,
         title: 'Photos & Videos Access',
         message:
             'SnapSort needs access to your photos and videos to show them here. '
@@ -118,59 +181,51 @@ class _MediaScreenState extends State<MediaScreen> with WidgetsBindingObserver {
 
     return RefreshIndicator(
       onRefresh: provider.refresh,
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final columns = constraints.maxWidth >= 1100
-              ? 4
-              : constraints.maxWidth >= 700
-                  ? 3
-                  : 2;
-          return CustomScrollView(
-            physics: const AlwaysScrollableScrollPhysics(),
-            cacheExtent: 1200,
-            slivers: [
-              if (provider.errorMessage != null)
-                SliverToBoxAdapter(
-                  child: _buildErrorBanner(provider),
-                ),
-              SliverToBoxAdapter(child: _buildFilterBar(provider)),
-              if (provider.isLoading && provider.items.isEmpty)
-                const SliverFillRemaining(
-                  hasScrollBody: false,
-                  child: Center(child: CircularProgressIndicator()),
-                )
-              else if (provider.items.isEmpty)
-                SliverFillRemaining(
-                  hasScrollBody: false,
-                  child: _buildEmptyState(provider),
-                )
-              else
-                SliverPadding(
-                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
-                  sliver: SliverGrid(
-                    gridDelegate:
-                        SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: columns,
-                      crossAxisSpacing: 8,
-                      mainAxisSpacing: 8,
-                      childAspectRatio: 0.82,
-                    ),
-                    delegate: SliverChildBuilderDelegate(
-                      (context, index) {
-                        final item = provider.items[index];
-                        return MediaTile(
-                          key: ValueKey('media-tile-${item.id}'),
-                          item: item,
-                          onTap: () => _openViewer(provider, index),
-                        );
-                      },
-                      childCount: provider.items.length,
-                    ),
+      child: _wrapPinch(
+        CustomScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          cacheExtent: 1200,
+          slivers: [
+            if (provider.errorMessage != null)
+              SliverToBoxAdapter(
+                child: _buildErrorBanner(provider),
+              ),
+            SliverToBoxAdapter(child: _buildFilterBar(provider)),
+            if (provider.isLoading && provider.items.isEmpty)
+              const SliverFillRemaining(
+                hasScrollBody: false,
+                child: Center(child: CircularProgressIndicator()),
+              )
+            else if (provider.items.isEmpty)
+              SliverFillRemaining(
+                hasScrollBody: false,
+                child: _buildEmptyState(provider),
+              )
+            else
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+                sliver: SliverGrid(
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: _gridColumns.clamp(2, 5).toInt(),
+                    crossAxisSpacing: 8,
+                    mainAxisSpacing: 8,
+                    childAspectRatio: 0.82,
+                  ),
+                  delegate: SliverChildBuilderDelegate(
+                    (context, index) {
+                      final item = provider.items[index];
+                      return MediaTile(
+                        key: ValueKey('media-tile-${item.id}'),
+                        item: item,
+                        onTap: () => _openViewer(provider, index),
+                      );
+                    },
+                    childCount: provider.items.length,
                   ),
                 ),
-            ],
-          );
-        },
+              ),
+          ],
+        ),
       ),
     );
   }

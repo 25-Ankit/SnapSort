@@ -1,91 +1,188 @@
-// Clean minimal Light/Dark Material 3 theme.
+// Material 3 app theming with user-selectable accent colors and an AMOLED
+// pure-black dark mode. Both light and dark themes are generated from the same
+// seed so the Settings swatches update every surface live.
 
 import 'package:flutter/material.dart';
 
-class AppTheme {
-  static ThemeData lightTheme = ThemeData(
-    useMaterial3: true,
-    brightness: Brightness.light,
-    colorScheme: ColorScheme.fromSeed(
-      seedColor: const Color(0xFF006E54),
-      brightness: Brightness.light,
-    ),
-    appBarTheme: const AppBarTheme(
-      centerTitle: false,
-      elevation: 0,
-      scrolledUnderElevation: 1,
-    ),
-    cardTheme: const CardTheme(
-      elevation: 0,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.all(Radius.circular(12)),
-        side: BorderSide(
-          color: Color(0xFFE0E0E0),
-        ),
-      ),
-    ),
-    chipTheme: ChipThemeData(
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(20),
-      ),
-      side: BorderSide(
-        color: Colors.grey.shade300,
-      ),
-    ),
-    inputDecorationTheme: InputDecorationTheme(
-      filled: true,
-      fillColor: Colors.grey.shade100,
-      border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(12),
-        borderSide: BorderSide.none,
-      ),
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-    ),
-    progressIndicatorTheme: const ProgressIndicatorThemeData(
-      linearTrackColor: Colors.transparent,
-    ),
-  );
+/// A curated Material 3 accent preset shown in Settings.
+class ThemeAccent {
+  const ThemeAccent({
+    required this.key,
+    required this.label,
+    required this.seedColor,
+    this.variant = DynamicSchemeVariant.tonalSpot,
+  });
 
-  static ThemeData darkTheme = ThemeData(
-    useMaterial3: true,
-    brightness: Brightness.dark,
-    colorScheme: ColorScheme.fromSeed(
-      seedColor: const Color(0xFF00B894),
-      brightness: Brightness.dark,
+  /// Stable identifier persisted in SharedPreferences.
+  final String key;
+
+  /// Human-readable label used by the Settings swatch tooltip.
+  final String label;
+
+  /// Seed color used by `ColorScheme.fromSeed`.
+  final Color seedColor;
+
+  /// Dynamic scheme variant that keeps the preset at the intended vibrancy.
+  final DynamicSchemeVariant variant;
+
+  /// Color shown in the circular swatch row.
+  Color get swatchColor => seedColor;
+}
+
+class AppTheme {
+  AppTheme._();
+
+  static const String defaultThemeColorKey = 'default_indigo';
+
+  /// Eight curated accents. Vivid presets use fidelity so they do not flatten
+  /// into pastel tones; Monochrome Slate intentionally removes all chroma.
+  static const List<ThemeAccent> accents = [
+    ThemeAccent(
+      key: defaultThemeColorKey,
+      label: 'Default Indigo',
+      seedColor: Color(0xFF4F46E5),
     ),
-    appBarTheme: const AppBarTheme(
-      centerTitle: false,
-      elevation: 0,
-      scrolledUnderElevation: 1,
+    ThemeAccent(
+      key: 'ocean_blue',
+      label: 'Ocean Blue',
+      seedColor: Color(0xFF0277BD),
     ),
-    cardTheme: const CardTheme(
-      elevation: 0,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.all(Radius.circular(12)),
-        side: BorderSide(
-          color: Color(0xFF333333),
+    ThemeAccent(
+      key: 'emerald',
+      label: 'Emerald',
+      seedColor: Color(0xFF00A86B),
+      variant: DynamicSchemeVariant.fidelity,
+    ),
+    ThemeAccent(
+      key: 'teal',
+      label: 'Teal',
+      seedColor: Color(0xFF00897B),
+    ),
+    ThemeAccent(
+      key: 'amber',
+      label: 'Amber',
+      seedColor: Color(0xFFFFB300),
+      variant: DynamicSchemeVariant.fidelity,
+    ),
+    ThemeAccent(
+      key: 'rose',
+      label: 'Rose',
+      seedColor: Color(0xFFE91E63),
+      variant: DynamicSchemeVariant.fidelity,
+    ),
+    ThemeAccent(
+      key: 'violet',
+      label: 'Violet',
+      seedColor: Color(0xFF7C4DFF),
+    ),
+    ThemeAccent(
+      key: 'monochrome_slate',
+      label: 'Monochrome Slate',
+      seedColor: Color(0xFF455A64),
+      variant: DynamicSchemeVariant.monochrome,
+    ),
+  ];
+
+  /// Resolves a persisted key, falling back to Default Indigo.
+  static ThemeAccent accentForKey(String? key) {
+    for (final accent in accents) {
+      if (accent.key == key) return accent;
+    }
+    return accents.first;
+  }
+
+  /// Returns true when [key] matches a known preset.
+  static bool isKnownAccentKey(String? key) {
+    return accents.any((accent) => accent.key == key);
+  }
+
+  /// Builds a complete Material 3 theme for [brightness].
+  ///
+  /// When [amoledDark] is true in dark mode, `surface` and the scaffold
+  /// background become pure black while the elevated `surfaceContainer*`
+  /// roles keep a subtle dark ladder so cards remain distinguishable.
+  static ThemeData buildTheme({
+    required Brightness brightness,
+    String? themeColorKey,
+    bool amoledDark = false,
+  }) {
+    final accent = accentForKey(themeColorKey);
+    var scheme = ColorScheme.fromSeed(
+      seedColor: accent.seedColor,
+      brightness: brightness,
+      dynamicSchemeVariant: accent.variant,
+    );
+
+    final pureBlack = brightness == Brightness.dark && amoledDark;
+    if (pureBlack) {
+      scheme = scheme.copyWith(
+        surface: Colors.black,
+        surfaceDim: Colors.black,
+        surfaceContainerLowest: Colors.black,
+        surfaceContainerLow: const Color(0xFF0A0A0A),
+        surfaceContainer: const Color(0xFF121212),
+        surfaceContainerHigh: const Color(0xFF1A1A1A),
+        surfaceContainerHighest: const Color(0xFF242424),
+      );
+    }
+
+    final scaffoldColor = pureBlack ? Colors.black : scheme.surface;
+
+    return ThemeData(
+      useMaterial3: true,
+      brightness: brightness,
+      colorScheme: scheme,
+      scaffoldBackgroundColor: scaffoldColor,
+      appBarTheme: AppBarTheme(
+        centerTitle: false,
+        elevation: 0,
+        scrolledUnderElevation: 1,
+        backgroundColor: scaffoldColor,
+        foregroundColor: scheme.onSurface,
+      ),
+      navigationBarTheme: NavigationBarThemeData(
+        backgroundColor: scheme.surfaceContainer,
+        indicatorColor: scheme.secondaryContainer,
+        surfaceTintColor: scheme.surfaceTint,
+      ),
+      floatingActionButtonTheme: FloatingActionButtonThemeData(
+        backgroundColor: scheme.primaryContainer,
+        foregroundColor: scheme.onPrimaryContainer,
+      ),
+      cardTheme: CardTheme(
+        elevation: 0,
+        color: scheme.surfaceContainerLow,
+        surfaceTintColor: scheme.surfaceTint,
+        shape: RoundedRectangleBorder(
+          borderRadius: const BorderRadius.all(Radius.circular(12)),
+          side: BorderSide(color: scheme.outlineVariant),
         ),
       ),
-    ),
-    chipTheme: ChipThemeData(
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(20),
+      chipTheme: ChipThemeData(
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+        ),
+        side: BorderSide(color: scheme.outlineVariant),
       ),
-      side: BorderSide(
-        color: Colors.grey.shade700,
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: scheme.surfaceContainerHighest,
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide.none,
+        ),
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       ),
-    ),
-    inputDecorationTheme: InputDecorationTheme(
-      filled: true,
-      fillColor: Colors.grey.shade900,
-      border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(12),
-        borderSide: BorderSide.none,
+      progressIndicatorTheme: const ProgressIndicatorThemeData(
+        linearTrackColor: Colors.transparent,
       ),
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-    ),
-    progressIndicatorTheme: const ProgressIndicatorThemeData(
-      linearTrackColor: Colors.transparent,
-    ),
-  );
+    );
+  }
+
+  /// Backwards-compatible default themes for callers that do not need a
+  /// user-selected accent (tests, previews).
+  static ThemeData get lightTheme => buildTheme(brightness: Brightness.light);
+
+  static ThemeData get darkTheme => buildTheme(brightness: Brightness.dark);
 }

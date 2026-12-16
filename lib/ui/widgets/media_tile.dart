@@ -135,10 +135,14 @@ class _MediaTileState extends State<MediaTile> {
 
   Widget _placeholder({IconData? icon}) {
     return ColoredBox(
-      color: const Color(0x11000000),
+      color: Theme.of(context).colorScheme.surfaceContainerHighest,
       child: Center(
         child: icon != null
-            ? Icon(icon, size: 30, color: Colors.black38)
+            ? Icon(
+                icon,
+                size: 30,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              )
             : const SizedBox(
                 width: 18,
                 height: 18,

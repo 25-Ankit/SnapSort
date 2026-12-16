@@ -13,6 +13,7 @@ import 'package:snap_index/core/media_format.dart';
 import 'package:snap_index/data/models/media_item.dart';
 import 'package:snap_index/data/models/sync_session.dart';
 import 'package:snap_index/state/media_provider.dart';
+import 'package:snap_index/ui/widgets/zoomable_image.dart';
 import 'package:video_player/video_player.dart';
 
 class MediaViewerScreen extends StatefulWidget {
@@ -25,6 +26,7 @@ class MediaViewerScreen extends StatefulWidget {
 
   final List<MediaItem> items;
   final int initialIndex;
+
   /// Optional remote session for streaming videos from another device.
   /// When provided, videos are played via network URL with auth token.
   final SyncSession? remoteSession;
@@ -36,11 +38,14 @@ class MediaViewerScreen extends StatefulWidget {
 class _MediaViewerScreenState extends State<MediaViewerScreen> {
   late final PageController _pageController;
   late int _currentIndex;
+  bool _zoomGestureLocked = false;
+  int _zoomResetToken = 0;
 
   @override
   void initState() {
     super.initState();
-    _currentIndex = widget.initialIndex.clamp(0, widget.items.length - 1).toInt();
+    _currentIndex =
+        widget.initialIndex.clamp(0, widget.items.length - 1).toInt();
     _pageController = PageController(initialPage: _currentIndex);
   }
 
@@ -48,6 +53,19 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   void dispose() {
     _pageController.dispose();
     super.dispose();
+  }
+
+  void _onPageChanged(int index) {
+    setState(() {
+      _currentIndex = index;
+      _zoomGestureLocked = false;
+      _zoomResetToken++;
+    });
+  }
+
+  void _onZoomLockChanged(int index, bool locked) {
+    if (index != _currentIndex || locked == _zoomGestureLocked) return;
+    setState(() => _zoomGestureLocked = locked);
   }
 
   @override
@@ -59,13 +77,26 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         children: [
           PageView.builder(
             controller: _pageController,
+            physics: _zoomGestureLocked
+                ? const NeverScrollableScrollPhysics()
+                : const PageScrollPhysics(),
             itemCount: widget.items.length,
-            onPageChanged: (index) => setState(() => _currentIndex = index),
+            onPageChanged: _onPageChanged,
             itemBuilder: (context, index) {
               final current = widget.items[index];
-              return current.isVideo
-                  ? _VideoMediaPage(item: current, remoteSession: widget.remoteSession)
-                  : _ImageMediaPage(item: current);
+              if (current.isVideo) {
+                return _VideoMediaPage(
+                  item: current,
+                  remoteSession: widget.remoteSession,
+                );
+              }
+              return ZoomableImage(
+                key: ValueKey('media-zoom-${current.id}'),
+                resetToken: _zoomResetToken,
+                onZoomLockChanged: (locked) =>
+                    _onZoomLockChanged(index, locked),
+                child: _ImageMediaPage(item: current),
+              );
             },
           ),
           SafeArea(
@@ -175,20 +206,16 @@ class _ImageMediaPageState extends State<_ImageMediaPage> {
             ),
           );
         }
-        return InteractiveViewer(
-          minScale: 1,
-          maxScale: 5,
-          child: Center(
-            child: Image.memory(
-              bytes,
-              fit: BoxFit.contain,
-              gaplessPlayback: true,
-              errorBuilder: (_, __, ___) => const Center(
-                child: Icon(
-                  Icons.broken_image_outlined,
-                  color: Colors.white54,
-                  size: 64,
-                ),
+        return Center(
+          child: Image.memory(
+            bytes,
+            fit: BoxFit.contain,
+            gaplessPlayback: true,
+            errorBuilder: (_, __, ___) => const Center(
+              child: Icon(
+                Icons.broken_image_outlined,
+                color: Colors.white54,
+                size: 64,
               ),
             ),
           ),
@@ -224,7 +251,8 @@ class _VideoMediaPageState extends State<_VideoMediaPage> {
       VideoPlayerController controller;
       if (widget.remoteSession != null) {
         // Remote video streaming via network URL with auth token.
-        final url = 'http://${widget.remoteSession!.ip}:${widget.remoteSession!.port}/api/media/${Uri.encodeComponent(widget.item.id)}/raw?token=${widget.remoteSession!.token}';
+        final url =
+            'http://${widget.remoteSession!.ip}:${widget.remoteSession!.port}/api/media/${Uri.encodeComponent(widget.item.id)}/raw?token=${widget.remoteSession!.token}';
         controller = VideoPlayerController.networkUrl(Uri.parse(url));
       } else {
         // Local video playback.
@@ -387,8 +415,9 @@ class _VideoMediaPageState extends State<_VideoMediaPage> {
                 children: [
                   IconButton(
                     tooltip: value.isPlaying ? 'Pause' : 'Play',
-                    onPressed: () =>
-                        value.isPlaying ? controller.pause() : controller.play(),
+                    onPressed: () => value.isPlaying
+                        ? controller.pause()
+                        : controller.play(),
                     icon: Icon(
                       value.isPlaying ? Icons.pause : Icons.play_arrow,
                       color: Colors.white,
@@ -396,8 +425,7 @@ class _VideoMediaPageState extends State<_VideoMediaPage> {
                   ),
                   IconButton(
                     tooltip: muted ? 'Unmute' : 'Mute',
-                    onPressed: () =>
-                        controller.setVolume(muted ? 1.0 : 0.0),
+                    onPressed: () => controller.setVolume(muted ? 1.0 : 0.0),
                     icon: Icon(
                       muted ? Icons.volume_off : Icons.volume_up,
                       color: Colors.white,

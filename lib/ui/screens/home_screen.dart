@@ -20,6 +20,7 @@ import 'package:snap_index/ui/screens/viewer_screen.dart';
 import 'package:snap_index/ui/widgets/empty_state.dart';
 import 'package:snap_index/ui/widgets/date_header.dart';
 import 'package:snap_index/ui/widgets/permission_view.dart';
+import 'package:snap_index/ui/widgets/pinch_to_resize_grid.dart';
 import 'package:snap_index/ui/widgets/screenshot_tile.dart';
 import 'package:snap_index/ui/widgets/smart_sidebar.dart';
 
@@ -28,6 +29,7 @@ class HomeScreen extends StatefulWidget {
     super.key,
     this.clipboardService,
     this.voiceInputService,
+    this.tabSwipeLock,
   });
 
   /// Injectable desktop image clipboard used by Ctrl+C and hover actions.
@@ -36,11 +38,16 @@ class HomeScreen extends StatefulWidget {
   /// Injectable speech service. Falls back to the global Android service.
   final VoiceInputService? voiceInputService;
 
+  /// Shared lock that disables the outer tab PageView while a two-finger
+  /// pinch-to-resize gesture is active on the gallery.
+  final ValueNotifier<bool>? tabSwipeLock;
+
   @override
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+class _HomeScreenState extends State<HomeScreen>
+    with WidgetsBindingObserver, AutomaticKeepAliveClientMixin<HomeScreen> {
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   final _searchController = TextEditingController();
   final _searchFocusNode = FocusNode();
@@ -58,18 +65,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _gridColumns = 2;
   bool _columnsInitialized = false;
 
-  /// Raw pointer tracking for two-finger pinch detection. A Listener does not
-  /// enter the gesture arena, so GridView scrolling and drawer swipes keep
-  /// working on real Android devices while pinch still changes density.
-  final Map<int, Offset> _activePointers = <int, Offset>{};
-  double? _pinchStartDistance;
+  /// True while two or more fingers are on the grid; used to suppress the
+  /// one-finger Smart Folders drawer swipe that follows a pinch.
+  bool _pinchActive = false;
 
-  /// Ensures a single pinch only advances one column step.
-  bool _steppedThisPinch = false;
-
-  /// Remembers that a multi-touch gesture happened so its trailing drag-end
-  /// event can never open the Smart Folders drawer.
-  bool _multiPointerGesture = false;
+  /// Set after a pinch until the next fresh touch, so the trailing one-finger
+  /// drag-end event cannot open the Smart Folders drawer.
+  bool _pinchOccurred = false;
 
   /// Index of the screenshot that keyboard navigation currently targets.
   int _focusedIndex = 0;
@@ -78,11 +80,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _layoutIsWide = false;
 
   bool get _isWide => _layoutIsWide;
-  int get _minColumns => _isWide ? 3 : 2;
-  int get _maxColumns => _isWide ? 6 : 4;
+  int get _minColumns => 2;
+  int get _maxColumns => 5;
 
-  int get _wideColumns => _gridColumns.clamp(3, 6);
-  int get _compactColumns => _gridColumns.clamp(2, 4);
+  int get _wideColumns => _gridColumns.clamp(_minColumns, _maxColumns);
+  int get _compactColumns => _gridColumns.clamp(_minColumns, _maxColumns);
 
   SettingsProvider? get _settings {
     try {
@@ -91,6 +93,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       return null;
     }
   }
+
+  @override
+  bool get wantKeepAlive => true;
 
   @override
   void initState() {
@@ -113,10 +118,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     super.didChangeDependencies();
     if (!_columnsInitialized) {
       _columnsInitialized = true;
-      final wide = MediaQuery.of(context).size.width >= 800;
-      final preferred =
-          _settings?.defaultGridColumns ?? (wide ? 3 : 2);
-      _gridColumns = preferred.clamp(wide ? 3 : 2, wide ? 6 : 4).toInt();
+      final preferred = _settings?.defaultGridColumns ?? 2;
+      _gridColumns = preferred.clamp(_minColumns, _maxColumns).toInt();
     }
   }
 
@@ -283,7 +286,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   /// drag area keeps this from fighting Android's system back gesture.
   void _handleDrawerSwipe(DragEndDetails details) {
     if (!(_settings?.swipeDrawerEnabled ?? true)) return;
-    if (_isWide || _multiPointerGesture || _activePointers.length >= 2) return;
+    if (_isWide || _pinchActive || _pinchOccurred) return;
     final velocity = details.primaryVelocity ?? 0;
     if (velocity <= 300) return;
     final scaffold = _scaffoldKey.currentState;
@@ -292,66 +295,39 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  double? _currentPinchDistance() {
-    if (_activePointers.length != 2) return null;
-    final points = _activePointers.values.toList(growable: false);
-    return (points[0] - points[1]).distance;
-  }
-
-  void _handlePointerDown(PointerDownEvent event) {
-    if (_activePointers.isEmpty) {
-      _multiPointerGesture = false;
-    }
-    _activePointers[event.pointer] = event.position;
-    if (_activePointers.length == 2) {
-      _pinchStartDistance = _currentPinchDistance();
-      _steppedThisPinch = false;
-      _multiPointerGesture = true;
-    } else if (_activePointers.length > 2) {
-      _pinchStartDistance = null;
+  void _onGridColumnsChanged(int next) {
+    final clamped = next.clamp(_minColumns, _maxColumns).toInt();
+    if (clamped == _gridColumns) return;
+    setState(() => _gridColumns = clamped);
+    final settings = _settings;
+    if (settings != null) {
+      unawaited(settings.setDefaultGridColumns(clamped));
     }
   }
 
-  void _handlePointerMove(PointerMoveEvent event) {
-    if (!_activePointers.containsKey(event.pointer)) return;
-    _activePointers[event.pointer] = event.position;
-    if (!(_settings?.pinchToZoomEnabled ?? true)) return;
-    if (_activePointers.length != 2 ||
-        _pinchStartDistance == null ||
-        _steppedThisPinch) {
-      return;
-    }
-
-    final current = _currentPinchDistance();
-    final start = _pinchStartDistance;
-    if (current == null || start == null || start <= 0) return;
-    final scale = current / start;
-
-    int? next;
-    if (scale < 0.80) {
-      next = (_gridColumns + 1).clamp(_minColumns, _maxColumns);
-    } else if (scale > 1.25) {
-      next = (_gridColumns - 1).clamp(_minColumns, _maxColumns);
-    }
-    if (next == null) return;
-
-    _steppedThisPinch = true;
-    if (next == _gridColumns) return;
-
-    HapticFeedback.selectionClick();
-    setState(() => _gridColumns = next!);
+  void _onPinchActiveChanged(bool active) {
+    if (active) _pinchOccurred = true;
+    if (_pinchActive == active) return;
+    _pinchActive = active;
+    widget.tabSwipeLock?.value = active;
   }
 
-  void _handlePointerEnd(PointerEvent event) {
-    _activePointers.remove(event.pointer);
-    if (_activePointers.length < 2) {
-      _pinchStartDistance = null;
-      _steppedThisPinch = false;
-    } else if (_activePointers.length == 2) {
-      // A third finger lifted: rebaseline so the remaining pair stays stable.
-      _pinchStartDistance = _currentPinchDistance();
-      _steppedThisPinch = false;
-    }
+  void _onGridGestureStart() {
+    _pinchOccurred = false;
+  }
+
+  Widget _wrapPinch(Widget child) {
+    return PinchToResizeGrid(
+      detectorKey: const Key('gallery-pinch-detector'),
+      columns: _gridColumns.clamp(_minColumns, _maxColumns).toInt(),
+      minColumns: _minColumns,
+      maxColumns: _maxColumns,
+      enabled: _settings?.pinchToZoomEnabled ?? true,
+      onColumnsChanged: _onGridColumnsChanged,
+      onPinchActiveChanged: _onPinchActiveChanged,
+      onGestureStart: _onGridGestureStart,
+      child: child,
+    );
   }
 
   void _focusSearch() {
@@ -499,6 +475,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final isCompact = MediaQuery.of(context).size.width < 800;
     return Scaffold(
       key: _scaffoldKey,
@@ -516,20 +493,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               child: GestureDetector(
                 behavior: HitTestBehavior.translucent,
                 onHorizontalDragEnd: isCompact ? _handleDrawerSwipe : null,
-                child: Listener(
-                  key: const Key('gallery-pinch-detector'),
-                  behavior: HitTestBehavior.translucent,
-                  onPointerDown: _handlePointerDown,
-                  onPointerMove: _handlePointerMove,
-                  onPointerUp: _handlePointerEnd,
-                  onPointerCancel: _handlePointerEnd,
-                  child: Column(
-                    children: [
-                      if (provider.errorMessage != null)
-                        _buildErrorBanner(provider),
-                      Expanded(child: _buildBody(provider)),
-                    ],
-                  ),
+                child: Column(
+                  children: [
+                    if (provider.errorMessage != null)
+                      _buildErrorBanner(provider),
+                    Expanded(child: _buildBody(provider)),
+                  ],
                 ),
               ),
             ),
@@ -581,72 +550,74 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             bottom: true,
             child: RefreshIndicator(
               onRefresh: _onRefresh,
-              child: CustomScrollView(
-                physics: const AlwaysScrollableScrollPhysics(),
-                // Keep a few extra rows alive so filter changes and tests
-                // see the full first page even when tiles are tall.
-                cacheExtent: 1200,
-                slivers: [
-                  // Pinned search bar
-                  SliverAppBar(
-                    pinned: true,
-                    floating: true,
-                    snap: true,
-                    automaticallyImplyLeading: false,
-                    title: const Text('SnapSort'),
-                    actions: [
-                      IconButton(
-                        icon: const Icon(Icons.sync_alt),
-                        tooltip: 'Sync Devices',
-                        onPressed: _openSync,
-                      ),
-                      IconButton(
-                        key: const Key('settings-button'),
-                        icon: const Icon(Icons.settings_outlined),
-                        tooltip: 'Settings',
-                        onPressed: _openSettings,
-                      ),
-                    ],
-                    bottom: PreferredSize(
-                      preferredSize: const Size.fromHeight(120),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                            child: _buildSearchBar(provider),
-                          ),
-                          _buildQuickFilterChips(provider),
-                        ],
+              child: _wrapPinch(
+                CustomScrollView(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  // Keep a few extra rows alive so filter changes and tests
+                  // see the full first page even when tiles are tall.
+                  cacheExtent: 1200,
+                  slivers: [
+                    // Pinned search bar
+                    SliverAppBar(
+                      pinned: true,
+                      floating: true,
+                      snap: true,
+                      automaticallyImplyLeading: false,
+                      title: const Text('SnapSort'),
+                      actions: [
+                        IconButton(
+                          icon: const Icon(Icons.sync_alt),
+                          tooltip: 'Sync Devices',
+                          onPressed: _openSync,
+                        ),
+                        IconButton(
+                          key: const Key('settings-button'),
+                          icon: const Icon(Icons.settings_outlined),
+                          tooltip: 'Settings',
+                          onPressed: _openSettings,
+                        ),
+                      ],
+                      bottom: PreferredSize(
+                        preferredSize: const Size.fromHeight(120),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                              child: _buildSearchBar(provider),
+                            ),
+                            _buildQuickFilterChips(provider),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
 
-                  // Active filter chips directly under the search/filter bar.
-                  if (provider.smartFilter.hasActiveFilters)
-                    SliverToBoxAdapter(
-                        child: _buildActiveFilterChips(provider)),
+                    // Active filter chips directly under the search/filter bar.
+                    if (provider.smartFilter.hasActiveFilters)
+                      SliverToBoxAdapter(
+                          child: _buildActiveFilterChips(provider)),
 
-                  // Indexing progress banner
-                  if (provider.showIndexingBanner)
-                    SliverToBoxAdapter(child: _buildIndexingBanner(provider)),
+                    // Indexing progress banner
+                    if (provider.showIndexingBanner)
+                      SliverToBoxAdapter(child: _buildIndexingBanner(provider)),
 
-                  // Grid or empty state
-                  if (provider.items.isEmpty)
-                    SliverFillRemaining(
-                      hasScrollBody: false,
-                      child: _buildEmptyState(provider),
-                    )
-                  else
-                    ..._buildGallerySlivers(
-                      provider,
-                      columns: _wideColumns,
-                      spacing: 12,
+                    // Grid or empty state
+                    if (provider.items.isEmpty)
+                      SliverFillRemaining(
+                        hasScrollBody: false,
+                        child: _buildEmptyState(provider),
+                      )
+                    else
+                      ..._buildGallerySlivers(
+                        provider,
+                        columns: _wideColumns,
+                        spacing: 12,
+                      ),
+                    const SliverToBoxAdapter(
+                      child: SizedBox(height: 24),
                     ),
-                  const SliverToBoxAdapter(
-                    child: SizedBox(height: 24),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -662,69 +633,71 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       bottom: true,
       child: RefreshIndicator(
         onRefresh: _onRefresh,
-        child: CustomScrollView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          cacheExtent: 1200,
-          slivers: [
-            // Pinned app bar with branding + search
-            SliverAppBar(
-              pinned: true,
-              floating: true,
-              snap: true,
-              title: const Text('SnapSort'),
-              leading: const SmartFoldersDrawerButton(),
-              actions: [
-                IconButton(
-                  icon: const Icon(Icons.sync_alt),
-                  tooltip: 'Sync Devices',
-                  onPressed: _openSync,
-                ),
-                IconButton(
-                  key: const Key('settings-button'),
-                  icon: const Icon(Icons.settings_outlined),
-                  tooltip: 'Settings',
-                  onPressed: _openSettings,
-                ),
-              ],
-              bottom: PreferredSize(
-                preferredSize: const Size.fromHeight(120),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                      child: _buildSearchBar(provider),
-                    ),
-                    _buildQuickFilterChips(provider),
-                  ],
+        child: _wrapPinch(
+          CustomScrollView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            cacheExtent: 1200,
+            slivers: [
+              // Pinned app bar with branding + search
+              SliverAppBar(
+                pinned: true,
+                floating: true,
+                snap: true,
+                title: const Text('SnapSort'),
+                leading: const SmartFoldersDrawerButton(),
+                actions: [
+                  IconButton(
+                    icon: const Icon(Icons.sync_alt),
+                    tooltip: 'Sync Devices',
+                    onPressed: _openSync,
+                  ),
+                  IconButton(
+                    key: const Key('settings-button'),
+                    icon: const Icon(Icons.settings_outlined),
+                    tooltip: 'Settings',
+                    onPressed: _openSettings,
+                  ),
+                ],
+                bottom: PreferredSize(
+                  preferredSize: const Size.fromHeight(120),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                        child: _buildSearchBar(provider),
+                      ),
+                      _buildQuickFilterChips(provider),
+                    ],
+                  ),
                 ),
               ),
-            ),
 
-            // Active filter chips directly under the search/filter bar.
-            if (provider.smartFilter.hasActiveFilters)
-              SliverToBoxAdapter(child: _buildActiveFilterChips(provider)),
+              // Active filter chips directly under the search/filter bar.
+              if (provider.smartFilter.hasActiveFilters)
+                SliverToBoxAdapter(child: _buildActiveFilterChips(provider)),
 
-            // Indexing progress banner
-            if (provider.showIndexingBanner)
-              SliverToBoxAdapter(child: _buildIndexingBanner(provider)),
+              // Indexing progress banner
+              if (provider.showIndexingBanner)
+                SliverToBoxAdapter(child: _buildIndexingBanner(provider)),
 
-            // Grid or empty state
-            if (provider.items.isEmpty)
-              SliverFillRemaining(
-                hasScrollBody: false,
-                child: _buildEmptyState(provider),
-              )
-            else
-              ..._buildGallerySlivers(
-                provider,
-                columns: _compactColumns,
-                spacing: 8,
+              // Grid or empty state
+              if (provider.items.isEmpty)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: _buildEmptyState(provider),
+                )
+              else
+                ..._buildGallerySlivers(
+                  provider,
+                  columns: _compactColumns,
+                  spacing: 8,
+                ),
+              const SliverToBoxAdapter(
+                child: SizedBox(height: 24),
               ),
-            const SliverToBoxAdapter(
-              child: SizedBox(height: 24),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -811,9 +784,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           tooltip: _voiceListening ? 'Stop voice search' : 'Voice search',
           icon: Icon(
             _voiceListening ? Icons.mic : Icons.mic_none,
-            color: _voiceListening
-                ? Theme.of(context).colorScheme.primary
-                : null,
+            color:
+                _voiceListening ? Theme.of(context).colorScheme.primary : null,
           ),
           onPressed: _toggleVoiceSearch,
         ),

@@ -307,7 +307,7 @@ void main() {
     expect(provider.smartFilter.hasLinks, isTrue);
   });
 
-  testWidgets('pinch steps grid columns 2 -> 3 -> 4 and back, clamped',
+  testWidgets('pinch steps grid columns 2 -> 3 -> 4 -> 5 and back, clamped',
       (tester) async {
     _usePhoneSurface(tester);
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -353,9 +353,17 @@ void main() {
 
     _pinch(tester, scale: 0.5);
     await tester.pump();
-    expect(_gridColumns(tester), 4, reason: 'compact max is 4');
+    expect(_gridColumns(tester), 5);
 
-    // Pinch out: 4 -> 3 -> 2, then clamped.
+    _pinch(tester, scale: 0.5);
+    await tester.pump();
+    expect(_gridColumns(tester), 5, reason: 'compact max is 5');
+
+    // Pinch out: 5 -> 4 -> 3 -> 2, then clamped.
+    _pinch(tester, scale: 1.5);
+    await tester.pump();
+    expect(_gridColumns(tester), 4);
+
     _pinch(tester, scale: 1.5);
     await tester.pump();
     expect(_gridColumns(tester), 3);

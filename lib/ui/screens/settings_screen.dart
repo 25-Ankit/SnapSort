@@ -11,6 +11,7 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:snap_index/core/theme.dart';
 import 'package:snap_index/services/storage/windows_folder_adapter.dart';
 import 'package:snap_index/services/voice/voice_input_service.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
@@ -121,8 +122,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _exportBackup() async {
     final provider = context.read<ScreenshotProvider>();
     String? destination;
-    final desktop = !kIsWeb &&
-        (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
+    final desktop =
+        !kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
     if (desktop) {
       try {
         final location = await getSaveLocation(
@@ -245,8 +246,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final settings = context.watch<SettingsProvider>();
-    final wide = MediaQuery.of(context).size.width >= 800;
-    final gridChoices = wide ? const [3, 4, 5, 6] : const [2, 3, 4];
+    const gridChoices = [2, 3, 4, 5];
 
     return Scaffold(
       key: const Key('settings-screen'),
@@ -281,8 +281,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('Theme Mode',
-                  style: Theme.of(context).textTheme.labelLarge),
+              Text('Theme Mode', style: Theme.of(context).textTheme.labelLarge),
               const SizedBox(height: 8),
               SegmentedButton<ThemeMode>(
                 key: const Key('theme-mode-selector'),
@@ -310,6 +309,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             ],
           ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Accent Color',
+                  style: Theme.of(context).textTheme.labelLarge),
+              const SizedBox(height: 10),
+              _buildAccentSwatches(settings),
+            ],
+          ),
+        ),
+        SwitchListTile(
+          key: const Key('amoled-pure-black-switch'),
+          title: const Text('AMOLED Pure Black'),
+          subtitle: const Text(
+            'Use true black surfaces and a dark elevated surface ladder in '
+            'dark mode.',
+          ),
+          value: settings.amoledDark,
+          onChanged: (value) {
+            unawaited(settings.setAmoledDark(value));
+          },
         ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
@@ -356,6 +379,57 @@ class _SettingsScreenState extends State<SettingsScreen> {
           },
         ),
       ],
+    );
+  }
+
+  Widget _buildAccentSwatches(SettingsProvider settings) {
+    final scheme = Theme.of(context).colorScheme;
+    return SizedBox(
+      height: 48,
+      child: ListView.separated(
+        key: const Key('theme-color-picker'),
+        scrollDirection: Axis.horizontal,
+        itemCount: AppTheme.accents.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 10),
+        itemBuilder: (context, index) {
+          final accent = AppTheme.accents[index];
+          final selected = settings.themeColorKey == accent.key;
+          final checkColor = accent.swatchColor.computeLuminance() > 0.55
+              ? Colors.black
+              : Colors.white;
+          return Tooltip(
+            message: accent.label,
+            child: Semantics(
+              button: true,
+              selected: selected,
+              label: accent.label,
+              child: InkResponse(
+                key: Key('theme-color-${accent.key}'),
+                onTap: () {
+                  unawaited(settings.setThemeColorKey(accent.key));
+                },
+                radius: 24,
+                child: Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: accent.swatchColor,
+                    border: Border.all(
+                      color:
+                          selected ? scheme.onSurface : scheme.outlineVariant,
+                      width: selected ? 3 : 1,
+                    ),
+                  ),
+                  child: selected
+                      ? Icon(Icons.check, size: 20, color: checkColor)
+                      : null,
+                ),
+              ),
+            ),
+          );
+        },
+      ),
     );
   }
 

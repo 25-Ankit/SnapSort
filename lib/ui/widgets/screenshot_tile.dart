@@ -179,10 +179,14 @@ class _ScreenshotTileState extends State<ScreenshotTile> {
 
   Widget _placeholder({IconData? icon}) {
     return ColoredBox(
-      color: const Color(0x11000000),
+      color: Theme.of(context).colorScheme.surfaceContainerHighest,
       child: Center(
         child: icon != null
-            ? Icon(icon, size: 24, color: Colors.black38)
+            ? Icon(
+                icon,
+                size: 24,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              )
             : const SizedBox(
                 width: 18,
                 height: 18,
@@ -213,7 +217,7 @@ class _HoverActionButton extends StatelessWidget {
       shape: const CircleBorder(),
       child: IconButton(
         icon: Icon(icon, size: 16),
-        color: destructive ? Colors.redAccent : Colors.white,
+        color: destructive ? Theme.of(context).colorScheme.error : Colors.white,
         tooltip: tooltip,
         visualDensity: VisualDensity.compact,
         constraints: const BoxConstraints.tightFor(width: 30, height: 30),

@@ -22,23 +22,33 @@ Future<void> main() async {
     databaseFactory = databaseFactoryFfi;
   }
 
-  // Load preferences before the first frame so the saved ThemeMode applies
-  // without a light/dark flash.
+  // Load preferences before the first frame so the saved ThemeMode, accent,
+  // and AMOLED setting apply without a flash.
   final settings = SettingsProvider();
   await settings.load();
 
-  runApp(SnapSortApp(settings: settings));
+  // Prime the Photos & Videos grid from the SQLite metadata cache before the
+  // first frame. The device scan continues in the background.
+  final mediaProvider = MediaProvider();
+  await mediaProvider.initialize(backgroundSync: true);
+
+  runApp(SnapSortApp(settings: settings, mediaProvider: mediaProvider));
 }
 
 class SnapSortApp extends StatelessWidget {
-  const SnapSortApp({super.key, this.settings});
+  const SnapSortApp({super.key, this.settings, this.mediaProvider});
 
   /// Injectable for tests; main supplies a pre-loaded instance.
   final SettingsProvider? settings;
 
+  /// Injectable/pre-primed media provider. When omitted a fresh provider is
+  /// created lazily for tests and previews.
+  final MediaProvider? mediaProvider;
+
   @override
   Widget build(BuildContext context) {
     final settingsProvider = settings ?? SettingsProvider();
+    final media = mediaProvider;
     return MultiProvider(
       providers: [
         ChangeNotifierProvider.value(value: settingsProvider),
@@ -53,15 +63,25 @@ class SnapSortApp extends StatelessWidget {
             settings: context.read<SettingsProvider>(),
           ),
         ),
-        ChangeNotifierProvider(create: (_) => MediaProvider()),
+        if (media != null)
+          ChangeNotifierProvider.value(value: media)
+        else
+          ChangeNotifierProvider(create: (_) => MediaProvider()),
       ],
       child: Consumer<SettingsProvider>(
         builder: (context, settings, _) {
           return MaterialApp(
             title: 'SnapSort',
             debugShowCheckedModeBanner: false,
-            theme: AppTheme.lightTheme,
-            darkTheme: AppTheme.darkTheme,
+            theme: AppTheme.buildTheme(
+              brightness: Brightness.light,
+              themeColorKey: settings.themeColorKey,
+            ),
+            darkTheme: AppTheme.buildTheme(
+              brightness: Brightness.dark,
+              themeColorKey: settings.themeColorKey,
+              amoledDark: settings.amoledDark,
+            ),
             themeMode: settings.themeMode,
             home: const MainShell(),
           );

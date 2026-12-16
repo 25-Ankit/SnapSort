@@ -32,8 +32,13 @@ class SyncScreen extends StatefulWidget {
 }
 
 class _SyncScreenState extends State<SyncScreen>
-    with SingleTickerProviderStateMixin {
+    with
+        SingleTickerProviderStateMixin,
+        AutomaticKeepAliveClientMixin<SyncScreen> {
   late final TabController _tabs;
+
+  @override
+  bool get wantKeepAlive => true;
 
   final _ipController = TextEditingController();
   final _portController = TextEditingController();
@@ -220,7 +225,8 @@ class _SyncScreenState extends State<SyncScreen>
         if (!mounted) return;
         setState(() => _remoteItems = items);
       } else {
-        final items = await sync.fetchRemoteMediaItems(tab: 'gallery', page: _remoteMediaPage);
+        final items = await sync.fetchRemoteMediaItems(
+            tab: 'gallery', page: _remoteMediaPage);
         if (!mounted) return;
         if (_remoteMediaPage == 1) {
           setState(() => _remoteMediaItems = items);
@@ -485,6 +491,7 @@ class _SyncScreenState extends State<SyncScreen>
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     return Scaffold(
       appBar: AppBar(
         title: const Text('Sync Devices'),
@@ -565,7 +572,7 @@ class _SyncScreenState extends State<SyncScreen>
                       Icon(
                         Icons.circle,
                         size: 12,
-                        color: Colors.green.shade600,
+                        color: Theme.of(context).colorScheme.primary,
                       ),
                       const SizedBox(width: 8),
                       Text(
@@ -863,7 +870,9 @@ class _SyncScreenState extends State<SyncScreen>
       }
     }
     final sortedApps = apps.toList()..sort();
-    if (isScreenshotsTab && _remoteApp != null && !sortedApps.contains(_remoteApp)) {
+    if (isScreenshotsTab &&
+        _remoteApp != null &&
+        !sortedApps.contains(_remoteApp)) {
       apps.add(_remoteApp!);
       sortedApps
         ..clear()
@@ -1095,9 +1104,10 @@ class _SyncScreenState extends State<SyncScreen>
           ? ListView(
               children: [
                 const SizedBox(height: 80),
-                Center(child: Text(isScreenshotsTab
-                    ? 'No remote screenshots found.'
-                    : 'No remote photos or videos found.')),
+                Center(
+                    child: Text(isScreenshotsTab
+                        ? 'No remote screenshots found.'
+                        : 'No remote photos or videos found.')),
               ],
             )
           : NotificationListener<ScrollNotification>(
@@ -1121,7 +1131,8 @@ class _SyncScreenState extends State<SyncScreen>
                   mainAxisSpacing: 10,
                   childAspectRatio: 0.72,
                 ),
-                itemCount: items.length + (_hasMoreMedia && !isScreenshotsTab ? 1 : 0),
+                itemCount:
+                    items.length + (_hasMoreMedia && !isScreenshotsTab ? 1 : 0),
                 itemBuilder: (context, index) {
                   if (index >= items.length) {
                     return const Center(child: CircularProgressIndicator());
@@ -1158,7 +1169,8 @@ class _SyncScreenState extends State<SyncScreen>
     final index = _remoteMediaItems.indexWhere(
       (remote) => remote.id == item.id,
     );
-    final items = List<MediaItem>.from(_remoteMediaItems.map((m) => m.toMediaItem()));
+    final items =
+        List<MediaItem>.from(_remoteMediaItems.map((m) => m.toMediaItem()));
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => MediaViewerScreen(
@@ -1177,7 +1189,8 @@ class _SyncScreenState extends State<SyncScreen>
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Saved ${item.isVideo ? 'video' : 'photo'} to this device'),
+          content:
+              Text('Saved ${item.isVideo ? 'video' : 'photo'} to this device'),
           action: SnackBarAction(
             label: 'View',
             onPressed: () => _openSavedMedia(saved),
@@ -1194,8 +1207,7 @@ class _SyncScreenState extends State<SyncScreen>
   void _openSavedMedia(MediaItem saved) {
     if (!mounted) return;
     final local = context.read<MediaProvider>();
-    final index =
-        local.items.indexWhere((item) => item.id == saved.id);
+    final index = local.items.indexWhere((item) => item.id == saved.id);
     final items = index >= 0 ? local.items : <MediaItem>[saved];
     Navigator.push(
       context,

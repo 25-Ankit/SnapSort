@@ -14,6 +14,7 @@ import 'package:snap_index/services/ocr/url_extractor.dart';
 import 'package:snap_index/services/voice/voice_input_service.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
 import 'package:snap_index/ui/widgets/tag_note_editor.dart';
+import 'package:snap_index/ui/widgets/zoomable_image.dart';
 
 class ViewerScreen extends StatefulWidget {
   final int initialIndex;
@@ -46,7 +47,8 @@ class _ViewerScreenState extends State<ViewerScreen>
   ScreenshotItem get _currentItem => widget.items[_currentIndex];
   bool _showDetailsSheet = false;
 
-  double _currentScale = 1;
+  bool _zoomGestureLocked = false;
+  int _zoomResetToken = 0;
   double _dragOffset = 0;
   double _dragOpacity = 1;
   late final AnimationController _dragResetController;
@@ -91,19 +93,19 @@ class _ViewerScreenState extends State<ViewerScreen>
     _dragResetController.stop();
     setState(() {
       _currentIndex = index;
-      _currentScale = 1;
+      _zoomGestureLocked = false;
+      _zoomResetToken++;
       _dragOffset = 0;
       _dragOpacity = 1;
     });
   }
 
-  void _onPageScaleChanged(double scale) {
-    final clamped = scale < 1 ? 1.0 : scale;
-    if ((clamped - _currentScale).abs() < 0.01) return;
-    setState(() => _currentScale = clamped);
+  void _onZoomLockChanged(int index, bool locked) {
+    if (index != _currentIndex || locked == _zoomGestureLocked) return;
+    setState(() => _zoomGestureLocked = locked);
   }
 
-  bool get _canDragToDismiss => _currentScale <= 1.05;
+  bool get _canDragToDismiss => !_zoomGestureLocked;
 
   void _onVerticalDragUpdate(DragUpdateDetails details) {
     if (!_canDragToDismiss) return;
@@ -325,7 +327,7 @@ class _ViewerScreenState extends State<ViewerScreen>
                   offset: Offset(0, _dragOffset),
                   child: PageView.builder(
                     controller: _pageController,
-                    physics: _currentScale > 1.05
+                    physics: _zoomGestureLocked
                         ? const NeverScrollableScrollPhysics()
                         : const PageScrollPhysics(),
                     onPageChanged: _onPageChanged,
@@ -447,8 +449,7 @@ class _ViewerScreenState extends State<ViewerScreen>
           floatingActionButton: _showDetailsSheet
               ? null
               : FloatingActionButton(
-                  onPressed: () =>
-                      setState(() => _showDetailsSheet = true),
+                  onPressed: () => setState(() => _showDetailsSheet = true),
                   backgroundColor: Colors.black.withOpacity(0.7),
                   child: const Icon(
                     Icons.keyboard_arrow_up,
@@ -468,11 +469,16 @@ class _ViewerScreenState extends State<ViewerScreen>
           .read<ScreenshotProvider>()
           .storage
           .loadFileBytes(item.assetId),
-      child: _ZoomableScreenshot(
-        assetId: item.assetId,
-        onScaleChanged: (scale) {
-          if (index == _currentIndex) _onPageScaleChanged(scale);
-        },
+      child: ZoomableImage(
+        key: ValueKey('screenshot-zoom-${item.assetId}'),
+        resetToken: _zoomResetToken,
+        onZoomLockChanged: (locked) => _onZoomLockChanged(index, locked),
+        child: Center(
+          child: _StoredImage(
+            assetId: item.assetId,
+            fit: BoxFit.contain,
+          ),
+        ),
       ),
     );
   }
@@ -526,15 +532,13 @@ class _ViewerScreenState extends State<ViewerScreen>
                             ),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context)
-                                .textTheme
-                                .bodySmall
-                                ?.copyWith(
-                                  color: Theme.of(context)
-                                      .colorScheme
-                                      .onSurfaceVariant,
-                                  fontWeight: FontWeight.w500,
-                                ),
+                            style:
+                                Theme.of(context).textTheme.bodySmall?.copyWith(
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .onSurfaceVariant,
+                                      fontWeight: FontWeight.w500,
+                                    ),
                           ),
                         ),
                         IconButton(
@@ -782,74 +786,23 @@ class _ActionButton extends StatelessWidget {
   Widget build(BuildContext context) {
     return TextButton.icon(
       onPressed: onPressed,
-      icon: Icon(icon,
-          color: isDestructive ? Colors.red : Colors.white, size: 20),
+      icon: Icon(
+        icon,
+        color:
+            isDestructive ? Theme.of(context).colorScheme.error : Colors.white,
+        size: 20,
+      ),
       label: Text(
         label,
         style: TextStyle(
-          color: isDestructive ? Colors.red : Colors.white,
+          color: isDestructive
+              ? Theme.of(context).colorScheme.error
+              : Colors.white,
           fontWeight: FontWeight.w500,
         ),
       ),
       style: TextButton.styleFrom(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      ),
-    );
-  }
-}
-
-/// Pinch-to-zoom image that reports its current scale so the parent can
-/// disable PageView physics and drag-to-dismiss while zoomed in.
-class _ZoomableScreenshot extends StatefulWidget {
-  const _ZoomableScreenshot({
-    required this.assetId,
-    required this.onScaleChanged,
-  });
-
-  final String assetId;
-  final ValueChanged<double> onScaleChanged;
-
-  @override
-  State<_ZoomableScreenshot> createState() => _ZoomableScreenshotState();
-}
-
-class _ZoomableScreenshotState extends State<_ZoomableScreenshot> {
-  final TransformationController _transformationController =
-      TransformationController();
-  double _scale = 1;
-
-  @override
-  void initState() {
-    super.initState();
-    _transformationController.addListener(_handleTransform);
-  }
-
-  @override
-  void dispose() {
-    _transformationController.removeListener(_handleTransform);
-    _transformationController.dispose();
-    super.dispose();
-  }
-
-  void _handleTransform() {
-    final scale = _transformationController.value.getMaxScaleOnAxis();
-    if ((scale - _scale).abs() < 0.01) return;
-    _scale = scale;
-    widget.onScaleChanged(scale);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return InteractiveViewer(
-      transformationController: _transformationController,
-      minScale: 1,
-      maxScale: 5,
-      panEnabled: _scale > 1.05,
-      child: Center(
-        child: _StoredImage(
-          assetId: widget.assetId,
-          fit: BoxFit.contain,
-        ),
       ),
     );
   }

@@ -404,6 +404,7 @@ class CategoryAppBadge extends StatelessWidget {
           _Badge(
             label: _shortCategory(smartCategory),
             color: _categoryColor(smartCategory, colorScheme),
+            textColor: _categoryTextColor(smartCategory, colorScheme),
           ),
           const SizedBox(width: 4),
         ],
@@ -432,13 +433,26 @@ class CategoryAppBadge extends StatelessWidget {
   Color _categoryColor(String cat, ColorScheme scheme) {
     switch (cat) {
       case 'Receipts':
-        return Colors.green.withOpacity(0.2);
+        return scheme.tertiaryContainer;
       case 'Code & Links':
-        return Colors.blue.withOpacity(0.2);
+        return scheme.secondaryContainer;
       case 'OTPs & Codes':
-        return Colors.orange.withOpacity(0.2);
+        return scheme.primaryContainer;
       default:
         return scheme.surfaceContainerHighest;
+    }
+  }
+
+  Color _categoryTextColor(String cat, ColorScheme scheme) {
+    switch (cat) {
+      case 'Receipts':
+        return scheme.onTertiaryContainer;
+      case 'Code & Links':
+        return scheme.onSecondaryContainer;
+      case 'OTPs & Codes':
+        return scheme.onPrimaryContainer;
+      default:
+        return scheme.onSurface;
     }
   }
 }
