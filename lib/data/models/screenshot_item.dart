@@ -212,6 +212,9 @@ class ScreenshotItem {
     List<ExtractedEntity> entities = const [],
     String qrPayload = '',
     int? indexedAt,
+    String? dominantColor,
+    bool? isDarkTheme,
+    String? dhash,
   }) {
     return ScreenshotItem(
       assetId: assetId,
@@ -230,6 +233,9 @@ class ScreenshotItem {
       indexedAt: indexedAt ?? DateTime.now().millisecondsSinceEpoch,
       entities: entities,
       qrPayload: qrPayload,
+      dominantColor: dominantColor,
+      isDarkTheme: isDarkTheme ?? false,
+      dhash: dhash,
     );
   }
 

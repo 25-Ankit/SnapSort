@@ -9,6 +9,7 @@ import 'package:snap_index/data/models/extracted_entity.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/services/categorization/rule_engine.dart';
 import 'package:snap_index/services/entities/entity_extractor.dart';
+import 'package:snap_index/services/image_analysis/image_analyzer.dart';
 import 'package:snap_index/services/ocr/ocr_engine.dart';
 import 'package:snap_index/services/ocr/ocr_factory.dart';
 import 'package:snap_index/services/ocr/url_extractor.dart';
@@ -26,13 +27,16 @@ class IndexingService {
     this._storage, {
     OcrEngine? ocr,
     QrPayloadDecoder? qrDecoder,
+    ImageAnalyzer? imageAnalyzer,
   })  : _ocr = ocr ?? createOcrEngine(),
-        _qrDecoder = qrDecoder ?? const QrPayloadDecoder();
+        _qrDecoder = qrDecoder ?? const QrPayloadDecoder(),
+        _imageAnalyzer = imageAnalyzer ?? const ImageAnalyzer();
 
   final ScreenshotStorage _storage;
   final DatabaseService _db = DatabaseService.instance;
   final OcrEngine _ocr;
   final QrPayloadDecoder _qrDecoder;
+  final ImageAnalyzer _imageAnalyzer;
 
   IndexingProgressCallback? _progressCallback;
 
@@ -150,6 +154,9 @@ class IndexingService {
         final qrPayload = item.qrPayload.isNotEmpty
             ? item.qrPayload
             : await _decodeQrFor(item);
+        final analysis = item.dhash != null && item.dhash!.isNotEmpty && item.dominantColor != null
+            ? null
+            : await _analyzeImage(item);
 
         final unchanged = sourceApp == item.sourceApp &&
             deviceType == item.deviceType &&
@@ -157,7 +164,11 @@ class IndexingService {
             hasLinks == item.hasLinks &&
             listEquals(urls, item.detectedUrls) &&
             _entitiesEqual(entities, item.entities) &&
-            qrPayload == item.qrPayload;
+            qrPayload == item.qrPayload &&
+            (analysis == null ||
+                (analysis.dominantColor.name == item.dominantColor &&
+                    analysis.isDarkTheme == item.isDarkTheme &&
+                    analysis.dhash == item.dhash));
         if (unchanged) continue;
 
         updates.add(
@@ -169,6 +180,9 @@ class IndexingService {
             hasLinks: hasLinks,
             entities: entities,
             qrPayload: qrPayload,
+            dominantColor: analysis?.dominantColor.name ?? item.dominantColor,
+            isDarkTheme: analysis?.isDarkTheme ?? item.isDarkTheme,
+            dhash: analysis?.dhash ?? item.dhash,
           ),
         );
       }
@@ -181,6 +195,17 @@ class IndexingService {
     } catch (_) {
       _reportProgress(0, 0, false);
       rethrow;
+    }
+  }
+
+  /// Analyzes an image for dominant color, dark theme, and dHash.
+  Future<ImageAnalysis?> _analyzeImage(ScreenshotItem item) async {
+    try {
+      final bytes = await _storage.loadFileBytes(item.assetId);
+      if (bytes == null || bytes.isEmpty) return null;
+      return await _imageAnalyzer.analyze(bytes);
+    } catch (_) {
+      return null;
     }
   }
 
@@ -243,7 +268,7 @@ class IndexingService {
   }
 
   /// Extracts OCR text (when supported), detects URLs/entities, decodes any
-  /// QR/barcode payload offline, and builds a v5 row.
+  /// QR/barcode payload offline, analyzes image for color/dHash, and builds a v5 row.
   Future<ScreenshotItem> _indexOne(StorageScreenshot screenshot) async {
     var text = '';
     var urls = <String>[];
@@ -275,6 +300,17 @@ class IndexingService {
       qrPayload = '';
     }
 
+    // Analyze image for dominant color, dark theme, and dHash.
+    ImageAnalysis? analysis;
+    try {
+      final bytes = await _storage.loadFileBytes(screenshot.id);
+      if (bytes != null && bytes.isNotEmpty) {
+        analysis = await _imageAnalyzer.analyze(bytes);
+      }
+    } catch (_) {
+      analysis = null;
+    }
+
     return ScreenshotItem.create(
       assetId: screenshot.id,
       filePath: screenshot.filePath,
@@ -293,6 +329,9 @@ class IndexingService {
       detectedUrls: urls,
       entities: entities,
       qrPayload: qrPayload,
+      dominantColor: analysis?.dominantColor.name,
+      isDarkTheme: analysis?.isDarkTheme ?? false,
+      dhash: analysis?.dhash,
     );
   }
 

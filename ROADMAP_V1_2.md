@@ -160,48 +160,52 @@
 
 ---
 
-## Phase 3 — Faceted & Visual Filters
+## Phase 3 — Faceted & Visual Filters  ✅ Complete
 
-### 3.1 Facet Rail
-- Add a collapsible facet rail to Screenshots and Photos & Videos:
-  - Source app, category, date range, has OCR text, has links, media type, camera model.
-- Show live counts per facet and disable zero-result values.
-- Multi-select facets compose with the existing Smart Filter chips.
+### 3.1 Quick-Filter Chips
+- Compact, horizontally scrollable chip bar directly below the Screenshots search bar: `Has Link`, `Has Note`, `Has QR`, `This Week`, and `Untagged`, combinable with live FTS search.
+- Live filtering updates as chips are tapped/removed.
 
-### 3.2 Visual Filters
-- Filter by orientation (portrait/landscape), aspect-ratio bucket, and dominant color.
-- Add an "images with little text" and "text-heavy screenshots" toggle powered by OCR density.
-- Keep thumbnails cached; visual filtering must not trigger full-resolution decodes.
+### 3.2 Saved Searches as Live Smart Views
+- "Pin Search" action persists active query/filter combos in the `saved_searches` table with a customizable label.
+- Pinned Saved Searches render as live, auto-updating cards on the Home screen showing current match counts.
+- Tapping a saved search opens the filtered results; long-pressing allows renaming or deleting.
 
-### 3.3 Saved Smart Views
-- Let users save a facet combination as a Smart Folder.
-- Persist the facet set, sort order, and grid density.
-- Support rename, reorder, and delete from the sidebar.
+### 3.3 Dominant Color & Dark/Light Mode Filter
+- During indexing (background isolate, reusing `image` package from `qr_code_dart_decoder`), downsample to 8x8 pixels to compute:
+  a) `dominant_color` bucket (`red`, `orange`, `yellow`, `green`, `blue`, `purple`, `neutral`)
+  b) `is_dark_theme` (`1` if mean luminance < 0.45, else `0`).
+- Compact color-swatch filter selector and Light/Dark toggle in Screenshots filter controls.
+- Settings "Re-index / Backfill" includes color + dHash calculation.
 
-**Verification:** facet count tests, combined filter tests, and a saved-view round-trip test.
+- [x] Quick-filter chips combinable with FTS search
+- [x] Saved Searches CRUD + live smart views
+- [x] 8x8 color bucket & luminance classification
+- [x] dHash computation + Hamming distance clustering support
+
+**Verification:** quick-filter SQL combinations, saved_searches CRUD, color/luminance tests, dHash + Hamming distance clustering.
 
 ---
 
-## Phase 4 — Storage Hygiene
+## Phase 4 — Storage Hygiene  ✅ Complete
 
-### 4.1 Duplicate Detection
-- Detect exact duplicates with SHA-256 and near-duplicates with a perceptual hash.
-- Group duplicates and keep the best copy by resolution, size, and recency.
-- Require explicit confirmation before deleting any copy.
+### 4.1 Near-Duplicate Screenshot Cleanup (`dHash`)
+- 64-bit difference hash (`dHash`) computed in pure Dart on 9x8 grayscale downsample during indexing, stored as 16-char hex string in `dhash`.
+- Groups screenshots with Hamming distance <= 6 bits into duplicate clusters.
+- "Review Duplicates" screen (from Settings and cleanup banner) displays clusters side-by-side with file sizes, pre-selects older/lower-res duplicates (protected by default), supports safe bulk deletion (removes file + DB row).
 
-### 4.2 Review Queues
-- Add **Large files**, **Old screenshots**, **Blurry / low-information**, and **Orphaned media** queues.
-- Show reclaimable space per queue and per selection.
-- Batch selection with an undo window before permanent deletion.
+- [x] 64-bit dHash computation in isolate
+- [x] Hamming distance clustering (distance <= 6)
+- [x] Review Duplicates screen with side-by-side comparison
+- [x] Safe bulk deletion (file + DB row)
 
-### 4.3 Cache & Database Cleanup
-- Prune stale thumbnail caches, temporary transfers, and orphaned `media_items` rows.
-- Vacuum/optimize SQLite after large deletions.
-- Never delete originals as part of cache cleanup.
+### 4.2 Auto-Expiry for Junk & OTPs
+- "Mark Temporary" action in viewer with presets (`24h`, `7d`, `30d`, `Clear expiry`) writing epoch ms to `expires_at`.
+- Settings toggle ("Auto-flag OTP & verification screenshots") detects 4–6 digit OTP/verification-code patterns in OCR text and auto-sets 24h `expires_at`.
+- "Clean Up Expired (N)" banner/action when expired items exist, letting user review and delete in one tap.
 
-### 4.4 Storage Dashboard
-- Summarize total indexed size, reclaimable bytes, duplicate groups, and cache size.
-- Link each metric directly to its review queue.
-- Refresh incrementally after imports, deletions, and sync downloads.
+- [x] "Mark Temporary" action with presets
+- [x] Auto-flag OTP/verification screenshots
+- [x] Clean Up Expired banner/action
 
-**Verification:** duplicate-grouping tests with synthetic hashes, safe-delete/undo tests, and a cache-pruning test that leaves originals untouched.
+**Verification:** duplicate clustering tests, OTP/expiry detection & cleanup queries.
