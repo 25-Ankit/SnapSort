@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 import 'package:snap_index/core/constants.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/services/desktop/drag_service.dart';
+import 'package:snap_index/services/search/search_text.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
 
 class ScreenshotTile extends StatefulWidget {
@@ -20,6 +21,10 @@ class ScreenshotTile extends StatefulWidget {
   final VoidCallback? onCopy;
   final VoidCallback? onDelete;
 
+  /// Active search query; when non-empty the tile will show the search
+  /// snippet with highlighted matches.
+  final String? searchQuery;
+
   const ScreenshotTile({
     super.key,
     required this.item,
@@ -29,6 +34,7 @@ class ScreenshotTile extends StatefulWidget {
     this.showHoverActions = false,
     this.onCopy,
     this.onDelete,
+    this.searchQuery,
   });
 
   @override
@@ -139,6 +145,24 @@ class _ScreenshotTileState extends State<ScreenshotTile> {
               ),
             ),
           ),
+            // Search snippet preview overlay (when searching)
+            if (widget.searchQuery != null &&
+                widget.searchQuery!.isNotEmpty &&
+                widget.item.searchSnippet.isNotEmpty)
+              Positioned(
+                left: 6,
+                right: 6,
+                bottom: 6,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withOpacity(0.8),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: _buildSearchSnippet(widget.item.searchSnippet),
+                ),
+              ),
         ],
       ),
     );
@@ -193,6 +217,33 @@ class _ScreenshotTileState extends State<ScreenshotTile> {
                 child: CircularProgressIndicator(strokeWidth: 2),
               ),
       ),
+    );
+  }
+
+  Widget _buildSearchSnippet(String snippet) {
+    final segments = SearchText.parseSnippet(snippet);
+    if (segments.isEmpty) return const SizedBox.shrink();
+    final colorScheme = Theme.of(context).colorScheme;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: segments.map((segment) {
+        return Text(
+          segment.text,
+          style: TextStyle(
+            fontSize: 11,
+            color: segment.highlighted
+                ? colorScheme.primaryContainer
+                : Colors.white70,
+            backgroundColor: segment.highlighted
+                ? colorScheme.onPrimaryContainer
+                : Colors.transparent,
+            fontWeight:
+                segment.highlighted ? FontWeight.w600 : FontWeight.normal,
+          ),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        );
+      }).toList(),
     );
   }
 }

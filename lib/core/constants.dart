@@ -3,7 +3,7 @@
 class AppConstants {
   // Database
   static const String dbName = 'snap_index.db';
-  static const int dbVersion = 4;
+  static const int dbVersion = 5;
 
   // Photos & Videos metadata filters.
   static const int mediaHighResMinWidth = 3840;

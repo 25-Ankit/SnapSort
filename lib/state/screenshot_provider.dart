@@ -69,6 +69,7 @@ class ScreenshotProvider extends ChangeNotifier {
   bool _hasPermission = false;
   bool _disposed = false;
   String? _errorMessage;
+  String? _searchSuggestion;
 
   // Live counts for sidebar badges
   List<SourceAppCount> _sourceAppCounts = [];
@@ -85,6 +86,9 @@ class ScreenshotProvider extends ChangeNotifier {
   bool get isInitialized => _isInitialized;
   bool get hasPermission => _hasPermission;
   String? get errorMessage => _errorMessage;
+
+  /// "Did you mean?" correction for a zero-result query, if any.
+  String? get searchSuggestion => _searchSuggestion;
 
   /// Platform storage used by tiles/viewer for thumbnails, files, and deletes.
   ScreenshotStorage get storage => _storage;
@@ -186,6 +190,22 @@ class ScreenshotProvider extends ChangeNotifier {
       _smartFilter.hasLinks,
       recentOnly: _smartFilter.recentOnly,
     );
+    await _refreshSearchSuggestion();
+  }
+
+  /// Computes a byte-size-independent typo suggestion only when a real query
+  /// returned zero rows.
+  Future<void> _refreshSearchSuggestion() async {
+    final query = _smartFilter.query.trim();
+    if (query.isEmpty || _items.isNotEmpty) {
+      _searchSuggestion = null;
+      return;
+    }
+    try {
+      _searchSuggestion = await _db.suggestSearchCorrection(query);
+    } catch (_) {
+      _searchSuggestion = null;
+    }
   }
 
   /// Load live counts for sidebar badges
@@ -298,6 +318,7 @@ class ScreenshotProvider extends ChangeNotifier {
     } catch (e) {
       _errorMessage = 'Search failed: ${_describe(e)}';
     }
+    await _refreshSearchSuggestion();
     if (!_disposed) notifyListeners();
   }
 

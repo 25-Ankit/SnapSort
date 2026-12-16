@@ -1,6 +1,13 @@
-// Immutable data model for an indexed screenshot (schema v3).
+// Immutable data model for an indexed screenshot (schema v5).
+//
+// v5 adds typed entities, offline QR/barcode payloads, and visual/storage
+// metadata columns used by the v1.2 retrieval and hygiene phases. The
+// `searchSnippet` / `searchRank` fields are transient: they are computed by a
+// query and never written back to SQLite.
 
 import 'dart:convert';
+
+import 'package:snap_index/data/models/extracted_entity.dart';
 
 class ScreenshotItem {
   final String assetId;
@@ -18,6 +25,26 @@ class ScreenshotItem {
   final String note;
   final int indexedAt;
 
+  /// Values extracted from [extractedText] for one-tap actions.
+  final List<ExtractedEntity> entities;
+
+  /// Offline-decoded QR/barcode payload (empty when none was found).
+  final String qrPayload;
+
+  /// Reserved for Phase 3 visual filters.
+  final String? dominantColor;
+  final bool isDarkTheme;
+  final String? dhash;
+
+  /// Reserved for Phase 2.3 expiry reminders.
+  final int? expiresAt;
+
+  /// Transient one-line search preview with highlight markers.
+  final String searchSnippet;
+
+  /// Transient relevance score (higher is better) for FTS4 fallback ranking.
+  final double searchRank;
+
   const ScreenshotItem({
     required this.assetId,
     this.filePath = '',
@@ -33,6 +60,14 @@ class ScreenshotItem {
     this.tags = const [],
     this.note = '',
     required this.indexedAt,
+    this.entities = const [],
+    this.qrPayload = '',
+    this.dominantColor,
+    this.isDarkTheme = false,
+    this.dhash,
+    this.expiresAt,
+    this.searchSnippet = '',
+    this.searchRank = 0,
   });
 
   factory ScreenshotItem.fromMap(Map<String, dynamic> map) {
@@ -51,6 +86,14 @@ class ScreenshotItem {
       tags: _decodeStringList(map['tags']),
       note: map['note'] as String? ?? '',
       indexedAt: map['indexed_at'] as int,
+      entities: _decodeEntities(map['entities_json']),
+      qrPayload: map['qr_payload'] as String? ?? '',
+      dominantColor: map['dominant_color'] as String?,
+      isDarkTheme: (map['is_dark_theme'] as int? ?? 0) == 1,
+      dhash: map['dhash'] as String?,
+      expiresAt: map['expires_at'] as int?,
+      searchSnippet: map['search_snippet'] as String? ?? '',
+      searchRank: (map['search_rank'] as num?)?.toDouble() ?? 0,
     );
   }
 
@@ -70,16 +113,25 @@ class ScreenshotItem {
       'tags': jsonEncode(tags),
       'note': note,
       'indexed_at': indexedAt,
+      'entities_json': jsonEncode(entities.map((e) => e.toJson()).toList()),
+      'qr_payload': qrPayload,
+      'dominant_color': dominantColor,
+      'is_dark_theme': isDarkTheme ? 1 : 0,
+      'dhash': dhash,
+      'expires_at': expiresAt,
     };
   }
 
-  /// Values used by the FTS4 index. Tags/note are searchable alongside OCR.
+  /// Values exposed to the legacy FTS map helper. External-content FTS5 reads
+  /// these directly from the screenshots table; FTS4 triggers copy them.
   Map<String, dynamic> toFtsMap() {
     return {
       'asset_id': assetId,
       'extracted_text': extractedText,
       'tags': jsonEncode(tags),
       'note': note,
+      'source_app': sourceApp,
+      'qr_payload': qrPayload,
     };
   }
 
@@ -98,6 +150,14 @@ class ScreenshotItem {
     List<String>? tags,
     String? note,
     int? indexedAt,
+    List<ExtractedEntity>? entities,
+    String? qrPayload,
+    String? dominantColor,
+    bool? isDarkTheme,
+    String? dhash,
+    int? expiresAt,
+    String? searchSnippet,
+    double? searchRank,
   }) {
     return ScreenshotItem(
       assetId: assetId ?? this.assetId,
@@ -114,6 +174,14 @@ class ScreenshotItem {
       tags: tags ?? this.tags,
       note: note ?? this.note,
       indexedAt: indexedAt ?? this.indexedAt,
+      entities: entities ?? this.entities,
+      qrPayload: qrPayload ?? this.qrPayload,
+      dominantColor: dominantColor ?? this.dominantColor,
+      isDarkTheme: isDarkTheme ?? this.isDarkTheme,
+      dhash: dhash ?? this.dhash,
+      expiresAt: expiresAt ?? this.expiresAt,
+      searchSnippet: searchSnippet ?? this.searchSnippet,
+      searchRank: searchRank ?? this.searchRank,
     );
   }
 
@@ -141,6 +209,8 @@ class ScreenshotItem {
     required List<String> detectedUrls,
     List<String> tags = const [],
     String note = '',
+    List<ExtractedEntity> entities = const [],
+    String qrPayload = '',
     int? indexedAt,
   }) {
     return ScreenshotItem(
@@ -158,6 +228,8 @@ class ScreenshotItem {
       tags: tags,
       note: note,
       indexedAt: indexedAt ?? DateTime.now().millisecondsSinceEpoch,
+      entities: entities,
+      qrPayload: qrPayload,
     );
   }
 
@@ -176,10 +248,31 @@ class ScreenshotItem {
     }
   }
 
+  static List<ExtractedEntity> _decodeEntities(Object? raw) {
+    if (raw is List) {
+      return raw
+          .map(ExtractedEntity.fromJson)
+          .whereType<ExtractedEntity>()
+          .toList();
+    }
+    if (raw is! String || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      return decoded
+          .map(ExtractedEntity.fromJson)
+          .whereType<ExtractedEntity>()
+          .toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
   @override
   String toString() {
     return 'ScreenshotItem(assetId: $assetId, createdAt: $createdAt, '
         'sourceApp: $sourceApp, smartCategory: $smartCategory, '
-        'hasLinks: $hasLinks, tags: $tags, indexedAt: $indexedAt)';
+        'hasLinks: $hasLinks, tags: $tags, indexedAt: $indexedAt, '
+        'entities: ${entities.length}, qrPayload: $qrPayload)';
   }
 }

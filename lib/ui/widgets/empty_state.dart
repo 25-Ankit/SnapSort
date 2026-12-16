@@ -1,4 +1,7 @@
 // Contextual empty state (no screenshots / no search hits).
+//
+// Supports an optional "Did you mean?" suggestion chip that re-runs the
+// corrected query when tapped.
 
 import 'package:flutter/material.dart';
 
@@ -11,6 +14,8 @@ enum EmptyStateType {
 class EmptyState extends StatelessWidget {
   final EmptyStateType type;
   final String? searchQuery;
+  final String? didYouMean;
+  final VoidCallback? onDidYouMean;
   final VoidCallback? onRefresh;
   final VoidCallback? onClearFilters;
 
@@ -18,6 +23,8 @@ class EmptyState extends StatelessWidget {
     super.key,
     required this.type,
     this.searchQuery,
+    this.didYouMean,
+    this.onDidYouMean,
     this.onRefresh,
     this.onClearFilters,
   });
@@ -53,6 +60,39 @@ class EmptyState extends StatelessWidget {
         break;
     }
 
+    final actions = <Widget>[];
+    if (onClearFilters != null) {
+      actions.add(
+        FilledButton.icon(
+          onPressed: onClearFilters,
+          icon: const Icon(Icons.clear_all),
+          label: const Text('Clear Filters'),
+        ),
+      );
+    }
+    if (onRefresh != null) {
+      actions.add(
+        OutlinedButton.icon(
+          onPressed: onRefresh,
+          icon: const Icon(Icons.refresh),
+          label: const Text('Refresh'),
+        ),
+      );
+    }
+    if (didYouMean != null && onDidYouMean != null) {
+      actions.add(
+        ActionChip(
+          label: Text('Did you mean: $didYouMean?'),
+          onPressed: onDidYouMean,
+          backgroundColor: colorScheme.primaryContainer,
+          labelStyle: TextStyle(
+            color: colorScheme.onPrimaryContainer,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+      );
+    }
+
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(32),
@@ -80,20 +120,13 @@ class EmptyState extends StatelessWidget {
               ),
               textAlign: TextAlign.center,
             ),
-            if (onClearFilters != null) ...[
+            if (actions.isNotEmpty) ...[
               const SizedBox(height: 24),
-              FilledButton.icon(
-                onPressed: onClearFilters,
-                icon: const Icon(Icons.clear_all),
-                label: const Text('Clear Filters'),
-              ),
-            ],
-            if (onRefresh != null) ...[
-              const SizedBox(height: 12),
-              OutlinedButton.icon(
-                onPressed: onRefresh,
-                icon: const Icon(Icons.refresh),
-                label: const Text('Refresh'),
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: actions,
               ),
             ],
           ],

@@ -30,6 +30,10 @@ dependencies:
   equatable: ^2.0.5
   qr_flutter: ^4.1.0
   mobile_scanner: ^5.2.3
+  # Pure-Dart offline QR/barcode decoding for screenshot indexing. Unlike
+  # mobile_scanner's camera scanner this has no native .so dependencies, so it
+  # works identically on Android 10-16 and Windows x64.
+  qr_code_dart_decoder: ^0.3.0
   shared_preferences: ^2.5.0
   # Silent progress notifications (indexing + LAN transfers).
   # 17.x is the newest major line compatible with Flutter 3.24.3 / Dart 3.5.

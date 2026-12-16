@@ -34,7 +34,7 @@ void main() {
       inMemoryDatabasePath,
       options: OpenDatabaseOptions(
         version: AppConstants.dbVersion,
-        onCreate: (db, version) => DatabaseService.createSchema(db),
+        onCreate: (db, version) => DatabaseService.createSchema(db, enableFts5: false),
       ),
     );
     service.useDatabase(db);
@@ -66,7 +66,7 @@ void main() {
         dbPath,
         options: OpenDatabaseOptions(
           version: AppConstants.dbVersion,
-          onCreate: (db, version) => DatabaseService.createSchema(db),
+          onCreate: (db, version) => DatabaseService.createSchema(db, enableFts5: false),
         ),
       );
       addTearDown(isolated.close);

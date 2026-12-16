@@ -5,11 +5,14 @@
 
 import 'package:flutter/foundation.dart';
 import 'package:snap_index/data/database_service.dart';
+import 'package:snap_index/data/models/extracted_entity.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/services/categorization/rule_engine.dart';
+import 'package:snap_index/services/entities/entity_extractor.dart';
 import 'package:snap_index/services/ocr/ocr_engine.dart';
 import 'package:snap_index/services/ocr/ocr_factory.dart';
 import 'package:snap_index/services/ocr/url_extractor.dart';
+import 'package:snap_index/services/qr/qr_decoder.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 
 typedef IndexingProgressCallback = void Function(
@@ -19,12 +22,17 @@ typedef IndexingProgressCallback = void Function(
 );
 
 class IndexingService {
-  IndexingService(this._storage, {OcrEngine? ocr})
-      : _ocr = ocr ?? createOcrEngine();
+  IndexingService(
+    this._storage, {
+    OcrEngine? ocr,
+    QrPayloadDecoder? qrDecoder,
+  })  : _ocr = ocr ?? createOcrEngine(),
+        _qrDecoder = qrDecoder ?? const QrPayloadDecoder();
 
   final ScreenshotStorage _storage;
   final DatabaseService _db = DatabaseService.instance;
   final OcrEngine _ocr;
+  final QrPayloadDecoder _qrDecoder;
 
   IndexingProgressCallback? _progressCallback;
 
@@ -138,12 +146,18 @@ class IndexingService {
             RuleEngine.smartCategoryFromText(item.extractedText);
         final urls = UrlExtractor.extract(item.extractedText);
         final hasLinks = urls.isNotEmpty;
+        final entities = EntityExtractor.extract(item.extractedText);
+        final qrPayload = item.qrPayload.isNotEmpty
+            ? item.qrPayload
+            : await _decodeQrFor(item);
 
         final unchanged = sourceApp == item.sourceApp &&
             deviceType == item.deviceType &&
             smartCategory == item.smartCategory &&
             hasLinks == item.hasLinks &&
-            listEquals(urls, item.detectedUrls);
+            listEquals(urls, item.detectedUrls) &&
+            _entitiesEqual(entities, item.entities) &&
+            qrPayload == item.qrPayload;
         if (unchanged) continue;
 
         updates.add(
@@ -153,6 +167,8 @@ class IndexingService {
             smartCategory: smartCategory,
             detectedUrls: urls,
             hasLinks: hasLinks,
+            entities: entities,
+            qrPayload: qrPayload,
           ),
         );
       }
@@ -226,8 +242,8 @@ class IndexingService {
     }
   }
 
-  /// Extracts OCR text (when supported), detects URLs, and builds a v3 row
-  /// classified by the deterministic RuleEngine.
+  /// Extracts OCR text (when supported), detects URLs/entities, decodes any
+  /// QR/barcode payload offline, and builds a v5 row.
   Future<ScreenshotItem> _indexOne(StorageScreenshot screenshot) async {
     var text = '';
     var urls = <String>[];
@@ -248,6 +264,17 @@ class IndexingService {
       urls = <String>[];
     }
 
+    final entities = EntityExtractor.extract(text);
+    var qrPayload = '';
+    try {
+      final bytes = await _storage.loadFileBytes(screenshot.id);
+      if (bytes != null && bytes.isNotEmpty) {
+        qrPayload = await _qrDecoder.decode(bytes);
+      }
+    } catch (_) {
+      qrPayload = '';
+    }
+
     return ScreenshotItem.create(
       assetId: screenshot.id,
       filePath: screenshot.filePath,
@@ -264,7 +291,32 @@ class IndexingService {
       smartCategory: RuleEngine.smartCategoryFromText(text),
       extractedText: text,
       detectedUrls: urls,
+      entities: entities,
+      qrPayload: qrPayload,
     );
+  }
+
+  /// Decodes a QR/barcode from an existing indexed row during Settings
+  /// backfill, returning '' when the image is no longer available.
+  Future<String> _decodeQrFor(ScreenshotItem item) async {
+    try {
+      final bytes = await _storage.loadFileBytes(item.assetId);
+      if (bytes == null || bytes.isEmpty) return '';
+      return await _qrDecoder.decode(bytes);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  static bool _entitiesEqual(
+    List<ExtractedEntity> a,
+    List<ExtractedEntity> b,
+  ) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 
   /// Dispose resources.

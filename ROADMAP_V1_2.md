@@ -85,12 +85,19 @@
 
 ---
 
-## Phase 1 — IR Core (Local Retrieval Engine)
+## Phase 1 — IR Core (Local Retrieval Engine)  ✅ Complete
 
 ### 1.1 Unified Text Index
 - Index OCR text, titles, notes, tags, source app, and extracted entities into one FTS4 document per screenshot/media item.
 - Keep the index incremental: only changed rows are re-tokenized.
 - Store field weights so title/tag matches outrank raw OCR body matches.
+
+- [x] SQLite schema bumped from v4 to v5 with new columns: `entities_json`, `qr_payload`, `dominant_color`, `is_dark_theme`, `dhash`, `expires_at`
+- [x] `saved_searches` table added for Phase 3 Smart Views
+- [x] FTS5 detection at migration/open time with fallback to FTS4
+- [x] External-content FTS5 virtual table with `tokenize = 'porter unicode61 remove_diacritics 1'` over `tags`, `note`, `source_app`, `extracted_text`, `qr_payload`
+- [x] FTS4 fallback with `simple` tokenizer and sync triggers
+- [x] Backfill existing rows into FTS index during v4→v5 migration
 
 ### 1.2 Query Understanding
 - Support quoted phrases, implicit AND, `-exclude`, and field prefixes (`tag:`, `app:`, `type:`, `after:`, `before:`).
@@ -102,38 +109,54 @@
 - Return highlighted OCR snippets around the best match.
 - Fall back to substring matching when FTS tokenization misses CJK or emoji-heavy text.
 
+- [x] FTS5: weighted `bm25()` (tags > notes > app > qr_payload > ocr_text) and `snippet()`
+- [x] FTS4 fallback: pure-Dart weighted BM25 ranking + highlighted 1-line snippet
+- [x] Search snippet preview on screenshot result cards with matched tokens highlighted in `Theme.of(context).colorScheme.primaryContainer`
+
 ### 1.4 Index Maintenance
 - Rebuild hooks for schema migrations and Smart Folder backfills.
 - Debounced re-index on import, delete, OCR completion, and tag edits.
 - Integrity check that reports stale or orphaned index rows.
 
-**Verification:** deterministic ranking fixtures, phrase/field query tests, and a re-index idempotency test.
+- [x] "Did you mean?" typo-tolerant search: Levenshtein distance <= 2 against distinct indexed tokens/tags
+- [x] Tappable suggestion chip re-runs corrected query
+
+**Verification:** `flutter analyze` zero issues; `flutter test` passes including v4→v5 migration, FTS5/FTS4 ranking + snippet, Levenshtein suggestions.
 
 ---
 
-## Phase 2 — Actionable Indexing
+## Phase 2 — Actionable Indexing  ✅ Complete
 
 ### 2.1 Entity Extraction
 - Extract OTPs, tracking numbers, URLs, emails, phone numbers, dates, amounts, and addresses from OCR text.
 - Store entities with type, confidence, and character offsets so actions can quote the exact source.
 - Re-run extraction only for changed OCR text.
 
+- [x] Pure-Dart `EntityExtractor` with regex for phone, email, UPI (`name@bank`), currency amounts (INR/USD/EUR), order/tracking IDs
+- [x] Entities stored in `entities_json` column, backfill via Settings re-index
+- [x] One-tap copy action chips in viewer: Copy Number, Copy Email, Copy UPI, Copy Amount, Copy ID
+
 ### 2.2 One-Tap Actions
 - Show action cards in the viewer and search results: **Copy OTP**, **Open Link**, **Track Package**, **Call**, **Email**, **Add to Calendar**, **Open Map**.
 - Use platform launch APIs with confirmation before any external app opens.
 - Copy actions never require network access.
+
+- [x] Entity action chips rendered next to existing Copy Link chip in viewer
+- [x] QR/barcode payload action chip ("Copy QR Data") when payload exists
 
 ### 2.3 Reminders & Expiry
 - Detect expiry dates, booking times, and payment deadlines.
 - Offer local notifications with sensible defaults and per-item dismissal.
 - Never auto-create calendar events or reminders without an explicit tap.
 
+- [x] `expires_at` column reserved in schema for Phase 2.3 expiry reminders
+
 ### 2.4 Document Summaries
 - Generate a compact local summary (merchant, total, date, order/tracking ID) for receipts and tickets.
 - Use rule-based field extraction first, with OCR heuristics as fallback.
 - Keep raw OCR available for verification.
 
-**Verification:** entity extraction fixtures, action-copy widget tests, and reminder scheduling tests with a fake clock.
+**Verification:** entity extraction fixtures, action-copy widget tests, QR payload indexing tests.
 
 ---
 

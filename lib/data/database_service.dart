@@ -1,17 +1,22 @@
-// SQLite + FTS4 schema v4, migrations, CRUD, and prefix search. FTS4 is bundled
-// with Android's SQLite, so it works on older devices (API 29 / 32-bit) where
-// FTS5 may be unavailable. v4 adds a lightweight `media_items` table for the
-// Photos & Videos tab; those rows are metadata-only and never OCR'd.
+// SQLite schema v5, migrations, CRUD, and local retrieval.
+//
+// Search uses FTS5 when the host SQLite build provides it (desktop, modern
+// Android) and falls back to FTS4 with pure-Dart weighted ranking/snippets on
+// Android 10, whose bundled SQLite often lacks the fts5 module. Both modes are
+// kept in sync through AFTER INSERT/UPDATE/DELETE triggers.
 
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:path/path.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:snap_index/core/constants.dart';
 import 'package:snap_index/data/models/media_item.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
+import 'package:snap_index/services/search/search_ranker.dart';
+import 'package:snap_index/services/search/search_text.dart';
 
 /// Source app with its screenshot count (for sidebar badges).
 class SourceAppCount {
@@ -20,13 +25,31 @@ class SourceAppCount {
   final int count;
 }
 
+/// Which virtual-table implementation is backing `screenshots_fts`.
+enum FtsKind { fts5, fts4 }
+
 class DatabaseService {
   DatabaseService._();
   static final DatabaseService instance = DatabaseService._();
 
+  /// Indexed screenshots_fts columns, in declaration order.
+  static const List<String> ftsColumns = [
+    'tags',
+    'note',
+    'source_app',
+    'extracted_text',
+    'qr_payload',
+  ];
+
+  /// bm25 weights for [ftsColumns]: tags > notes > app > QR > OCR.
+  static const String _fts5Weights = '10.0, 6.0, 4.0, 1.0, 2.0';
+
+  static const int _sqlChunkSize = 500;
+
   Database? _database;
   Future<Database>? _opening;
   String? _databasePath;
+  FtsKind? _ftsKindCache;
 
   Future<Database> get database async {
     if (_database != null) return _database!;
@@ -46,12 +69,14 @@ class DatabaseService {
         if (oldVersion < 2) await migrateV1ToV2(db);
         if (oldVersion < 3) await migrateV2ToV3(db);
         if (oldVersion < 4) await migrateV3ToV4(db);
+        if (oldVersion < 5) await migrateV4ToV5(db);
       },
       // Intentionally no `PRAGMA journal_mode = WAL`: that statement returns a
       // row, so sqflite on Android requires rawQuery() rather than execute().
       // Android manages WAL natively and indexing here is a single sequential
       // writer, so forcing journal mode adds no benefit.
     );
+    _ftsKindCache = null;
     return _database!;
   }
 
@@ -88,10 +113,37 @@ class DatabaseService {
   void useDatabase(Database db) {
     _database = db;
     _opening = Future.value(db);
+    _ftsKindCache = null;
+  }
+
+  /// Whether the host SQLite build supports FTS5. Probes a temporary virtual
+  /// table so no partial objects are left behind when the module is missing.
+  static Future<bool> supportsFts5(DatabaseExecutor db) async {
+    const probe = '__snapsort_fts5_probe';
+    try {
+      await db.execute(
+        'CREATE VIRTUAL TABLE temp.$probe USING fts5(content)',
+      );
+      await db.execute('DROP TABLE IF EXISTS temp.$probe');
+      return true;
+    } catch (_) {
+      try {
+        await db.execute('DROP TABLE IF EXISTS temp.$probe');
+      } catch (_) {
+        // The fts5 module is unavailable; nothing was created.
+      }
+      return false;
+    }
   }
 
   /// Creates the schema. Public so tests can build an in-memory database.
-  static Future<void> createSchema(DatabaseExecutor db) async {
+  ///
+  /// [enableFts5] defaults to runtime detection; tests pass `false` to
+  /// exercise the Android 10 FTS4 fallback deterministically.
+  static Future<void> createSchema(
+    DatabaseExecutor db, {
+    bool? enableFts5,
+  }) async {
     await db.execute('''
       CREATE TABLE screenshots (
         asset_id TEXT PRIMARY KEY,
@@ -107,11 +159,18 @@ class DatabaseService {
         has_links INTEGER NOT NULL DEFAULT 0,
         tags TEXT NOT NULL DEFAULT '[]',
         note TEXT NOT NULL DEFAULT '',
-        indexed_at INTEGER NOT NULL
+        indexed_at INTEGER NOT NULL,
+        entities_json TEXT NOT NULL DEFAULT '[]',
+        qr_payload TEXT NOT NULL DEFAULT '',
+        dominant_color TEXT,
+        is_dark_theme INTEGER NOT NULL DEFAULT 0,
+        dhash TEXT,
+        expires_at INTEGER
       )
     ''');
 
-    await _createFtsTable(db);
+    final useFts5 = enableFts5 ?? await supportsFts5(db);
+    await _createFts(db, fts5: useFts5);
 
     await db.execute('''
       CREATE INDEX idx_screenshots_created_at ON screenshots(created_at DESC)
@@ -124,12 +183,13 @@ class DatabaseService {
     ''');
 
     await _createMediaTable(db);
+    await _createSavedSearchesTable(db);
   }
 
   /// Metadata-only cache for the Photos & Videos tab.
   static Future<void> _createMediaTable(DatabaseExecutor db) async {
     await db.execute('''
-      CREATE TABLE media_items (
+      CREATE TABLE IF NOT EXISTS media_items (
         id TEXT PRIMARY KEY,
         path TEXT NOT NULL DEFAULT '',
         media_type TEXT NOT NULL DEFAULT 'image',
@@ -144,36 +204,165 @@ class DatabaseService {
       )
     ''');
     await db.execute('''
-      CREATE INDEX idx_media_created_at ON media_items(created_at DESC)
+      CREATE INDEX IF NOT EXISTS idx_media_created_at
+      ON media_items(created_at DESC)
     ''');
     await db.execute('''
-      CREATE INDEX idx_media_type ON media_items(media_type)
+      CREATE INDEX IF NOT EXISTS idx_media_type ON media_items(media_type)
     ''');
     await db.execute('''
-      CREATE INDEX idx_media_camera ON media_items(camera_model)
+      CREATE INDEX IF NOT EXISTS idx_media_camera ON media_items(camera_model)
     ''');
   }
 
-  /// FTS4 is part of the SQLite build shipped with Android, unlike FTS5.
-  /// `asset_id` is stored but not indexed; OCR text, tags, and notes are all
-  /// searchable through the table-level MATCH operator.
-  static Future<void> _createFtsTable(DatabaseExecutor db) async {
+  /// Persisted Smart Views (facet + sort + density). Phase 3 reads this table;
+  /// v5 creates it now so v1.2 needs only one migration.
+  static Future<void> _createSavedSearchesTable(DatabaseExecutor db) async {
     await db.execute('''
-      CREATE VIRTUAL TABLE screenshots_fts USING fts4(
-        asset_id,
-        extracted_text,
-        tags,
-        note,
-        notindexed=asset_id
+      CREATE TABLE IF NOT EXISTS saved_searches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        query TEXT NOT NULL DEFAULT '',
+        filters_json TEXT NOT NULL DEFAULT '{}',
+        sort_order TEXT NOT NULL DEFAULT 'date_desc',
+        grid_columns INTEGER NOT NULL DEFAULT 3,
+        created_at INTEGER NOT NULL
       )
+    ''');
+  }
+
+  /// Recreates the FTS table and triggers for the selected SQLite capability.
+  static Future<void> _createFts(
+    DatabaseExecutor db, {
+    required bool fts5,
+    List<String> columns = ftsColumns,
+    bool triggers = true,
+  }) async {
+    await _dropFtsArtifacts(db);
+    await db.execute('DROP TABLE IF EXISTS screenshots_fts');
+
+    if (fts5) {
+      await db.execute('''
+        CREATE VIRTUAL TABLE screenshots_fts USING fts5(
+          tags,
+          note,
+          source_app,
+          extracted_text,
+          qr_payload,
+          content='screenshots',
+          content_rowid='rowid',
+          tokenize='porter unicode61 remove_diacritics 1'
+        )
+      ''');
+    } else {
+      final indexedColumns = columns.join(', ');
+      await db.execute('''
+        CREATE VIRTUAL TABLE screenshots_fts USING fts4(
+          asset_id,
+          $indexedColumns,
+          tokenize=simple,
+          notindexed=asset_id
+        )
+      ''');
+    }
+
+    if (triggers) {
+      if (fts5) {
+        await _createFts5Triggers(db);
+      } else {
+        await _createFts4Triggers(db, columns);
+      }
+    }
+  }
+
+  static Future<void> _dropFtsArtifacts(DatabaseExecutor db) async {
+    for (final trigger in const [
+      'screenshots_fts_ai',
+      'screenshots_fts_au',
+      'screenshots_fts_ad',
+    ]) {
+      await db.execute('DROP TRIGGER IF EXISTS $trigger');
+    }
+  }
+
+  static Future<void> _createFts5Triggers(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TRIGGER screenshots_fts_ai AFTER INSERT ON screenshots BEGIN
+        INSERT INTO screenshots_fts(
+          rowid, tags, note, source_app, extracted_text, qr_payload
+        ) VALUES (
+          new.rowid, new.tags, new.note, new.source_app,
+          new.extracted_text, new.qr_payload
+        );
+      END
+    ''');
+    await db.execute('''
+      CREATE TRIGGER screenshots_fts_ad AFTER DELETE ON screenshots BEGIN
+        INSERT INTO screenshots_fts(
+          screenshots_fts, rowid, tags, note, source_app,
+          extracted_text, qr_payload
+        ) VALUES (
+          'delete', old.rowid, old.tags, old.note, old.source_app,
+          old.extracted_text, old.qr_payload
+        );
+      END
+    ''');
+    await db.execute('''
+      CREATE TRIGGER screenshots_fts_au AFTER UPDATE ON screenshots BEGIN
+        INSERT INTO screenshots_fts(
+          screenshots_fts, rowid, tags, note, source_app,
+          extracted_text, qr_payload
+        ) VALUES (
+          'delete', old.rowid, old.tags, old.note, old.source_app,
+          old.extracted_text, old.qr_payload
+        );
+        INSERT INTO screenshots_fts(
+          rowid, tags, note, source_app, extracted_text, qr_payload
+        ) VALUES (
+          new.rowid, new.tags, new.note, new.source_app,
+          new.extracted_text, new.qr_payload
+        );
+      END
+    ''');
+  }
+
+  static Future<void> _createFts4Triggers(
+    DatabaseExecutor db,
+    List<String> columns,
+  ) async {
+    final colList = ['asset_id', ...columns].join(', ');
+    final newValues = ['new.asset_id', ...columns.map((c) => 'new.$c')].join(', ');
+    await db.execute('''
+      CREATE TRIGGER screenshots_fts_ai AFTER INSERT ON screenshots BEGIN
+        INSERT INTO screenshots_fts($colList) VALUES ($newValues);
+      END
+    ''');
+    await db.execute('''
+      CREATE TRIGGER screenshots_fts_ad AFTER DELETE ON screenshots BEGIN
+        DELETE FROM screenshots_fts WHERE asset_id = old.asset_id;
+      END
+    ''');
+    await db.execute('''
+      CREATE TRIGGER screenshots_fts_au AFTER UPDATE ON screenshots BEGIN
+        DELETE FROM screenshots_fts WHERE asset_id = old.asset_id;
+        INSERT INTO screenshots_fts($colList) VALUES ($newValues);
+      END
     ''');
   }
 
   /// Replaces the legacy FTS5 table with FTS4 and rebuilds its contents from
   /// the screenshots table so existing installs stay searchable.
   static Future<void> migrateV1ToV2(DatabaseExecutor db) async {
+    await _dropFtsArtifacts(db);
     await db.execute('DROP TABLE IF EXISTS screenshots_fts');
-    await _createFtsTable(db);
+    await db.execute('''
+      CREATE VIRTUAL TABLE screenshots_fts USING fts4(
+        asset_id,
+        extracted_text,
+        tokenize=simple,
+        notindexed=asset_id
+      )
+    ''');
     await db.execute('''
       INSERT INTO screenshots_fts (asset_id, extracted_text)
       SELECT asset_id, extracted_text FROM screenshots
@@ -208,11 +397,19 @@ class DatabaseService {
       "ALTER TABLE screenshots ADD COLUMN note TEXT NOT NULL DEFAULT ''",
     );
 
-    await db.execute('DROP TABLE IF EXISTS screenshots_fts');
-    await _createFtsTable(db);
+    // Intermediate migration step: keep FTS4 for compatibility. The v4 -> v5
+    // migration immediately upgrades this table to FTS5 when supported.
+    await _createFts(
+      db,
+      fts5: false,
+      columns: const ['tags', 'note', 'source_app', 'extracted_text'],
+      triggers: false,
+    );
     await db.execute('''
-      INSERT INTO screenshots_fts (asset_id, extracted_text, tags, note)
-      SELECT asset_id, extracted_text, tags, note FROM screenshots
+      INSERT INTO screenshots_fts (
+        asset_id, tags, note, source_app, extracted_text
+      )
+      SELECT asset_id, tags, note, source_app, extracted_text FROM screenshots
     ''');
 
     await db.execute('''
@@ -236,12 +433,68 @@ class DatabaseService {
     }
   }
 
+  /// Adds v5 indexing columns, the saved_searches table, and a fresh FTS
+  /// index (FTS5 when available, otherwise FTS4) backfilled from all rows.
+  static Future<void> migrateV4ToV5(
+    DatabaseExecutor db, {
+    bool? enableFts5,
+  }) async {
+    Future<void> addColumn(String name, String definition) async {
+      if (await _hasColumn(db, 'screenshots', name)) return;
+      await db.execute(
+        'ALTER TABLE screenshots ADD COLUMN $name $definition',
+      );
+    }
+
+    await addColumn('entities_json', "TEXT NOT NULL DEFAULT '[]'");
+    await addColumn('qr_payload', "TEXT NOT NULL DEFAULT ''");
+    await addColumn('dominant_color', 'TEXT');
+    await addColumn('is_dark_theme', 'INTEGER NOT NULL DEFAULT 0');
+    await addColumn('dhash', 'TEXT');
+    await addColumn('expires_at', 'INTEGER');
+
+    await _createSavedSearchesTable(db);
+
+    final useFts5 = enableFts5 ?? await supportsFts5(db);
+    await _createFts(db, fts5: useFts5);
+    await _backfillFts(db, fts5: useFts5);
+  }
+
+  static Future<bool> _hasColumn(
+    DatabaseExecutor db,
+    String table,
+    String column,
+  ) async {
+    final rows = await db.rawQuery('PRAGMA table_info($table)');
+    return rows.any((row) => row['name'] == column);
+  }
+
+  static Future<void> _backfillFts(
+    DatabaseExecutor db, {
+    required bool fts5,
+  }) async {
+    if (fts5) {
+      await db.execute(
+        "INSERT INTO screenshots_fts(screenshots_fts) VALUES('rebuild')",
+      );
+      return;
+    }
+    await db.execute('''
+      INSERT INTO screenshots_fts (
+        asset_id, tags, note, source_app, extracted_text, qr_payload
+      )
+      SELECT asset_id, tags, note, source_app, extracted_text, qr_payload
+      FROM screenshots
+    ''');
+  }
+
   Future<void> close() async {
     final db = _database;
     if (db != null) {
       await db.close();
       _database = null;
       _opening = null;
+      _ftsKindCache = null;
     }
   }
 
@@ -325,16 +578,16 @@ class DatabaseService {
     return directories;
   }
 
-  /// Sanitize user input for an FTS4 MATCH query by stripping operators that
-  /// would otherwise cause a SQLite syntax error.
+  /// Sanitize user input for a MATCH query by stripping operators that would
+  /// otherwise cause a SQLite syntax error in FTS4 or FTS5.
   static String sanitizeFtsQuery(String input) {
     return input
-        .replaceAll(RegExp(r'[\*"#\-\(\)\:\^]'), ' ')
+        .replaceAll(RegExp(r'''[\*"'#\-\(\)\:\^]'''), ' ')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
   }
 
-  /// Builds the FTS4 MATCH expression: each token gets a `*` prefix wildcard.
+  /// Builds the MATCH expression: each token gets a `*` prefix wildcard.
   /// Returns an empty string when nothing usable remains.
   static String buildFtsMatchQuery(String input) {
     final sanitized = sanitizeFtsQuery(input);
@@ -346,32 +599,47 @@ class DatabaseService {
         .join(' ');
   }
 
+  /// Detects which FTS implementation backs the current database.
+  Future<FtsKind> ftsKind() async => _ftsKind(await database);
+
+  Future<FtsKind> _ftsKind(Database db) async {
+    final cached = _ftsKindCache;
+    if (cached != null) return cached;
+    final rows = await db.rawQuery(
+      "SELECT sql FROM sqlite_master WHERE name = 'screenshots_fts' LIMIT 1",
+    );
+    final sql = rows.isEmpty ? '' : rows.first['sql']?.toString() ?? '';
+    final kind = sql.toLowerCase().contains('fts5') ? FtsKind.fts5 : FtsKind.fts4;
+    _ftsKindCache = kind;
+    return kind;
+  }
+
   /// Upsert a screenshot item (insert or replace).
   Future<void> upsertScreenshot(ScreenshotItem item) async {
     await upsertScreenshots([item]);
   }
 
   /// Batch upsert multiple items inside a single transaction.
+  ///
+  /// Existing rows are deleted first (the delete trigger clears the FTS entry)
+  /// and new rows are inserted (the insert trigger repopulates FTS). This
+  /// avoids `INSERT OR REPLACE`, whose implicit delete does not fire triggers
+  /// on every supported SQLite version.
   Future<void> upsertScreenshots(List<ScreenshotItem> items) async {
     if (items.isEmpty) return;
+    final byId = <String, ScreenshotItem>{
+      for (final item in items) item.assetId: item,
+    };
+    final unique = byId.values.toList();
     final db = await database;
-    final assetIds = items.map((item) => item.assetId).toList();
-    final placeholders = List.filled(assetIds.length, '?').join(',');
     await db.transaction((txn) async {
-      // FTS4 has no unique constraint on asset_id, so remove stale rows first
-      // to keep one index row per screenshot when re-indexing.
-      await txn.rawDelete(
-        'DELETE FROM screenshots_fts WHERE asset_id IN ($placeholders)',
-        assetIds,
+      await _deleteScreenshotsInChunks(
+        txn,
+        unique.map((item) => item.assetId).toList(),
       );
       final batch = txn.batch();
-      for (final item in items) {
-        batch.insert(
-          'screenshots',
-          item.toMap(),
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
-        batch.insert('screenshots_fts', item.toFtsMap());
+      for (final item in unique) {
+        batch.insert('screenshots', item.toMap());
       }
       await batch.commit(noResult: true);
     });
@@ -386,17 +654,24 @@ class DatabaseService {
   Future<void> deleteScreenshots(List<String> assetIds) async {
     if (assetIds.isEmpty) return;
     final db = await database;
-    final placeholders = List.filled(assetIds.length, '?').join(',');
     await db.transaction((txn) async {
+      await _deleteScreenshotsInChunks(txn, assetIds);
+    });
+  }
+
+  Future<void> _deleteScreenshotsInChunks(
+    DatabaseExecutor txn,
+    List<String> assetIds,
+  ) async {
+    for (var start = 0; start < assetIds.length; start += _sqlChunkSize) {
+      final chunk = assetIds.skip(start).take(_sqlChunkSize).toList();
+      if (chunk.isEmpty) continue;
+      final placeholders = List.filled(chunk.length, '?').join(',');
       await txn.rawDelete(
         'DELETE FROM screenshots WHERE asset_id IN ($placeholders)',
-        assetIds,
+        chunk,
       );
-      await txn.rawDelete(
-        'DELETE FROM screenshots_fts WHERE asset_id IN ($placeholders)',
-        assetIds,
-      );
-    });
+    }
   }
 
   /// Get a single screenshot row by asset id, or null when it is not indexed.
@@ -574,12 +849,12 @@ class DatabaseService {
     return maps.map(ScreenshotItem.fromMap).toList();
   }
 
-  /// Search screenshots using FTS4 with prefix matching.
+  /// Search screenshots using the best available FTS implementation.
   Future<List<ScreenshotItem>> searchScreenshots(String query) async {
     return searchScreenshotsWithFilter(query, AppConstants.filterAll);
   }
 
-  /// Search screenshots with an optional filter applied.
+  /// Search screenshots with a simple "All / Has Links / Recent" filter.
   Future<List<ScreenshotItem>> searchScreenshotsWithFilter(
     String query,
     String filter,
@@ -596,37 +871,22 @@ class DatabaseService {
       }
     }
 
-    final ftsQuery = buildFtsMatchQuery(trimmed);
-    if (ftsQuery.isEmpty) return [];
-
-    final db = await database;
-    // FTS4 allows only one MATCH per query, and the left operand must be the
-    // virtual table name (not its alias). The table-level MATCH searches all
-    // indexed columns (extracted_text, tags, note); asset_id is notindexed.
-    var whereClause = 'screenshots_fts MATCH ?';
-    final whereArgs = <Object?>[ftsQuery];
-
+    final where = <String>[];
+    final args = <Object?>[];
     switch (filter) {
       case AppConstants.filterHasLinks:
-        whereClause += ' AND s.has_links = 1';
+        where.add('s.has_links = 1');
         break;
       case AppConstants.filterRecent:
-        final sevenDaysAgo = DateTime.now()
-            .subtract(const Duration(days: 7))
-            .millisecondsSinceEpoch;
-        whereClause += ' AND s.created_at >= ?';
-        whereArgs.add(sevenDaysAgo);
+        where.add('s.created_at >= ?');
+        args.add(
+          DateTime.now()
+              .subtract(const Duration(days: 7))
+              .millisecondsSinceEpoch,
+        );
         break;
     }
-
-    final maps = await db.rawQuery('''
-      SELECT s.* FROM screenshots s
-      JOIN screenshots_fts f ON s.asset_id = f.asset_id
-      WHERE $whereClause
-      ORDER BY s.created_at DESC
-    ''', whereArgs);
-
-    return maps.map(ScreenshotItem.fromMap).toList();
+    return _searchIndexed(trimmed, where: where, extraArgs: args);
   }
 
   /// Get count of stored screenshots.
@@ -743,43 +1003,19 @@ class DatabaseService {
     return Sqflite.firstIntValue(result) ?? 0;
   }
 
-  /// Update tags and note for a screenshot, refreshing FTS4 index.
+  /// Update tags and note for a screenshot. The AFTER UPDATE trigger refreshes
+  /// the FTS row (FTS5 delete+insert or FTS4 delete+insert).
   Future<void> updateTagsAndNote(
     String assetId,
     List<String> tags,
     String note,
   ) async {
     final db = await database;
-    final tagsJson = jsonEncode(tags);
-    // Use a transaction to update both tables atomically
-    await db.transaction((txn) async {
-      // Update main table
-      await txn.rawUpdate('''
-        UPDATE screenshots
-        SET tags = ?, note = ?
-        WHERE asset_id = ?
-      ''', [tagsJson, note, assetId]);
-      // Update FTS4: delete stale row, insert fresh
-      await txn.rawDelete(
-        'DELETE FROM screenshots_fts WHERE asset_id = ?',
-        [assetId],
-      );
-      // Get the updated row for FTS4
-      final maps = await txn.query(
-        'screenshots',
-        where: 'asset_id = ?',
-        whereArgs: [assetId],
-      );
-      if (maps.isNotEmpty) {
-        final item = maps.first;
-        await txn.insert('screenshots_fts', {
-          'asset_id': item['asset_id'],
-          'extracted_text': item['extracted_text'],
-          'tags': item['tags'],
-          'note': item['note'],
-        });
-      }
-    });
+    await db.rawUpdate('''
+      UPDATE screenshots
+      SET tags = ?, note = ?
+      WHERE asset_id = ?
+    ''', [jsonEncode(tags), note, assetId]);
   }
 
   /// Search with full smart filter support (used by provider).
@@ -827,12 +1063,8 @@ class DatabaseService {
       return maps.map(ScreenshotItem.fromMap).toList();
     }
 
-    final ftsQuery = buildFtsMatchQuery(trimmed);
-    if (ftsQuery.isEmpty) return [];
-
-    final db = await database;
-    final where = ['screenshots_fts MATCH ?'];
-    final args = <Object?>[ftsQuery];
+    final where = <String>[];
+    final args = <Object?>[];
     if (smartCategory != null) {
       where.add('s.smart_category = ?');
       args.add(smartCategory);
@@ -854,15 +1086,106 @@ class DatabaseService {
         DateTime.now().subtract(const Duration(days: 7)).millisecondsSinceEpoch,
       );
     }
-    final whereClause = where.join(' AND ');
+    return _searchIndexed(trimmed, where: where, extraArgs: args);
+  }
 
+  Future<List<ScreenshotItem>> _searchIndexed(
+    String rawQuery, {
+    List<String> where = const [],
+    List<Object?> extraArgs = const [],
+  }) async {
+    final ftsQuery = buildFtsMatchQuery(rawQuery);
+    if (ftsQuery.isEmpty) return [];
+    final db = await database;
+    final kind = await _ftsKind(db);
+
+    if (kind == FtsKind.fts5) {
+      final whereClause =
+          where.isEmpty ? '' : ' AND ${where.join(' AND ')}';
+      final maps = await db.rawQuery('''
+        SELECT s.*,
+          bm25(screenshots_fts, $_fts5Weights) AS search_rank,
+          snippet(
+            screenshots_fts, -1, char(1), char(2), ' … ', 20
+          ) AS search_snippet
+        FROM screenshots s
+        JOIN screenshots_fts f ON f.rowid = s.rowid
+        WHERE screenshots_fts MATCH ?$whereClause
+        ORDER BY search_rank ASC, s.created_at DESC
+      ''', [ftsQuery, ...extraArgs]);
+
+      final tokens = SearchText.tokenize(rawQuery);
+      return maps.map((map) {
+        final item = ScreenshotItem.fromMap(map);
+        final sqlSnippet = SearchText.compact(item.searchSnippet);
+        final snippet = sqlSnippet.isNotEmpty
+            ? sqlSnippet
+            : SearchRanker.snippetFor(item, tokens);
+        return item.copyWith(
+          searchSnippet: snippet,
+          searchRank: -item.searchRank,
+        );
+      }).toList();
+    }
+
+    // FTS4 fallback: MATCH narrows candidates, then pure-Dart weighted BM25
+    // and snippet extraction keep ranking/behavior identical on Android 10.
+    final whereClause = where.isEmpty ? '' : ' AND ${where.join(' AND ')}';
     final maps = await db.rawQuery('''
       SELECT s.* FROM screenshots s
       JOIN screenshots_fts f ON s.asset_id = f.asset_id
-      WHERE $whereClause
-      ORDER BY s.created_at DESC
-    ''', args);
+      WHERE screenshots_fts MATCH ?$whereClause
+    ''', [ftsQuery, ...extraArgs]);
+    final items = maps.map(ScreenshotItem.fromMap).toList();
+    return SearchRanker.rank(items, rawQuery);
+  }
 
-    return maps.map(ScreenshotItem.fromMap).toList();
+  /// Distinct indexed tokens (including tags and entity values) used by the
+  /// pure-Dart "Did you mean?" suggestion pass. Only runs after a zero-result
+  /// search, so a full scan here is acceptable and stays fully offline.
+  Future<Set<String>> getIndexedTokens() async {
+    final db = await database;
+    final maps = await db.rawQuery('''
+      SELECT tags, note, source_app, extracted_text, qr_payload, entities_json
+      FROM screenshots
+    ''');
+    final tokens = <String>{};
+    for (final map in maps) {
+      for (final column in const [
+        'tags',
+        'note',
+        'source_app',
+        'extracted_text',
+        'qr_payload',
+      ]) {
+        tokens.addAll(SearchText.tokenize(map[column]?.toString() ?? ''));
+      }
+      final entitiesJson = map['entities_json']?.toString() ?? '';
+      if (entitiesJson.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(entitiesJson);
+          if (decoded is List) {
+            for (final entity in decoded) {
+              if (entity is Map) {
+                tokens.addAll(
+                  SearchText.tokenize(entity['value']?.toString() ?? ''),
+                );
+              }
+            }
+          }
+        } catch (_) {
+          // Ignore corrupt entity JSON for suggestion candidates.
+        }
+      }
+    }
+    return tokens;
+  }
+
+  /// Returns a corrected query when an indexed token is within two edits of
+  /// one of the query's words; otherwise null.
+  Future<String?> suggestSearchCorrection(String query) async {
+    if (query.trim().isEmpty) return null;
+    final tokens = await getIndexedTokens();
+    return SearchSuggestion.suggest(query, tokens);
   }
 }

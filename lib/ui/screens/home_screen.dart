@@ -749,6 +749,9 @@ class _HomeScreenState extends State<HomeScreen>
                     setState(() => _focusedIndex = entry.index);
                     _openViewer(provider, entry.index);
                   },
+                  searchQuery: provider.searchQuery.isNotEmpty
+                      ? provider.searchQuery
+                      : null,
                 );
               },
               childCount: bucket.entries.length,
@@ -989,6 +992,10 @@ class _HomeScreenState extends State<HomeScreen>
       return EmptyState(
         type: EmptyStateType.noSearchResults,
         searchQuery: provider.searchQuery,
+        didYouMean: provider.searchSuggestion,
+        onDidYouMean: provider.searchSuggestion != null
+            ? () => provider.setSearchQuery(provider.searchSuggestion!)
+            : null,
         onRefresh: _onRefresh,
         onClearFilters: hasFilters ? provider.clearFilters : null,
       );

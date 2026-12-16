@@ -7,6 +7,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:provider/provider.dart';
 import 'package:snap_index/core/date_grouping.dart';
+import 'package:snap_index/data/models/extracted_entity.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/services/desktop/clipboard_service.dart';
 import 'package:snap_index/services/desktop/drag_service.dart';
@@ -299,6 +300,47 @@ class _ViewerScreenState extends State<ViewerScreen>
     }
   }
 
+  Future<void> _copyQrPayload(String payload) async {
+    await Clipboard.setData(ClipboardData(text: payload));
+    _showMessage('QR data copied to clipboard');
+  }
+
+  List<Widget> _buildEntityActionChips(ScreenshotItem item) {
+    final chips = <Widget>[];
+    for (final entity in item.entities) {
+      final actionLabel = entity.type.actionLabel;
+      final value = entity.value;
+      chips.add(
+        _ActionButton(
+          icon: _iconForEntity(entity.type),
+          label: actionLabel,
+          onPressed: () => _copyEntity(value),
+        ),
+      );
+    }
+    return chips;
+  }
+
+  Future<void> _copyEntity(String value) async {
+    await Clipboard.setData(ClipboardData(text: value));
+    _showMessage('Copied to clipboard');
+  }
+
+  static IconData _iconForEntity(EntityType type) {
+    switch (type) {
+      case EntityType.phone:
+        return Icons.phone;
+      case EntityType.email:
+        return Icons.email;
+      case EntityType.upi:
+        return Icons.account_balance;
+      case EntityType.amount:
+        return Icons.attach_money;
+      case EntityType.orderId:
+        return Icons.confirmation_number;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final item = _currentItem;
@@ -422,6 +464,15 @@ class _ViewerScreenState extends State<ViewerScreen>
                             icon: Icons.open_in_new,
                             label: 'Open Link',
                             onPressed: _openLink,
+                          ),
+                        // One-tap entity action chips
+                        ..._buildEntityActionChips(item),
+                        // QR payload action chip
+                        if (item.qrPayload.isNotEmpty)
+                          _ActionButton(
+                            icon: Icons.qr_code_2,
+                            label: 'Copy QR Data',
+                            onPressed: () => _copyQrPayload(item.qrPayload),
                           ),
                         _ActionButton(
                           icon: Icons.share,
