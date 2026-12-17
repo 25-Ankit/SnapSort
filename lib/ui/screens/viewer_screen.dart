@@ -14,6 +14,7 @@ import 'package:snap_index/services/desktop/drag_service.dart';
 import 'package:snap_index/services/ocr/url_extractor.dart';
 import 'package:snap_index/services/voice/voice_input_service.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
+import 'package:snap_index/ui/widgets/drag_to_dismiss_wrapper.dart';
 import 'package:snap_index/ui/widgets/tag_note_editor.dart';
 import 'package:snap_index/ui/widgets/zoomable_image.dart';
 
@@ -50,10 +51,10 @@ class _ViewerScreenState extends State<ViewerScreen>
 
   bool _zoomGestureLocked = false;
   int _zoomResetToken = 0;
-  double _dragOffset = 0;
+
+  /// Backdrop opacity driven by DragToDismissWrapper so the Scaffold background
+  /// fades in sync while dragging down.
   double _dragOpacity = 1;
-  late final AnimationController _dragResetController;
-  Animation<double>? _dragResetAnimation;
 
   @override
   void initState() {
@@ -61,42 +62,20 @@ class _ViewerScreenState extends State<ViewerScreen>
     _currentIndex = widget.initialIndex;
     _pageController = PageController(initialPage: widget.initialIndex);
     _clipboard = widget.clipboardService ?? DesktopClipboardService();
-    _dragResetController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 180),
-    )..addListener(_onDragResetTick);
   }
 
   @override
   void dispose() {
-    _dragResetController.dispose();
     _pageController.dispose();
     _shortcutFocusNode.dispose();
     super.dispose();
   }
 
-  void _onDragResetTick() {
-    final animation = _dragResetAnimation;
-    if (animation == null || !mounted) return;
-    setState(() {
-      _dragOffset = animation.value;
-      _dragOpacity = _opacityForOffset(_dragOffset);
-    });
-  }
-
-  double _opacityForOffset(double offset) {
-    final height = MediaQuery.sizeOf(context).height;
-    if (height <= 0) return 1;
-    return (1 - offset / (height * 0.55)).clamp(0.15, 1.0).toDouble();
-  }
-
   void _onPageChanged(int index) {
-    _dragResetController.stop();
     setState(() {
       _currentIndex = index;
       _zoomGestureLocked = false;
       _zoomResetToken++;
-      _dragOffset = 0;
       _dragOpacity = 1;
     });
   }
@@ -106,41 +85,11 @@ class _ViewerScreenState extends State<ViewerScreen>
     setState(() => _zoomGestureLocked = locked);
   }
 
-  bool get _canDragToDismiss => !_zoomGestureLocked;
-
-  void _onVerticalDragUpdate(DragUpdateDetails details) {
-    if (!_canDragToDismiss) return;
-    _dragResetController.stop();
-    final next =
-        (_dragOffset + details.delta.dy).clamp(0.0, double.infinity).toDouble();
-    setState(() {
-      _dragOffset = next;
-      _dragOpacity = _opacityForOffset(next);
-    });
-  }
-
-  void _onVerticalDragEnd(DragEndDetails details) {
-    if (!_canDragToDismiss) return;
-    final velocity = details.primaryVelocity ?? 0;
-    if (_dragOffset > 120 || velocity > 700) {
-      Navigator.of(context).pop();
-      return;
-    }
-    _animateDragBack();
-  }
-
-  void _animateDragBack() {
-    if (_dragOffset <= 0) return;
-    _dragResetAnimation = Tween<double>(begin: _dragOffset, end: 0).animate(
-      CurvedAnimation(parent: _dragResetController, curve: Curves.easeOut),
-    );
-    _dragResetController.forward(from: 0).whenComplete(() {
-      if (!mounted) return;
-      setState(() {
-        _dragOffset = 0;
-        _dragOpacity = 1;
-      });
-    });
+  /// Reports live drag progress from [DragToDismissWrapper] so the Scaffold
+  /// background can fade in sync with the content.
+  void _onDragProgress(double offset, double opacity) {
+    if (!mounted) return;
+    setState(() => _dragOpacity = opacity);
   }
 
   Future<void> _copyText() async {
@@ -402,30 +351,25 @@ class _ViewerScreenState extends State<ViewerScreen>
           backgroundColor: Colors.black.withOpacity(_dragOpacity),
           body: Stack(
             children: [
-              // Full-screen image with pinch-to-zoom. The vertical drag
-              // recognizer only participates while the current page is not
-              // zoomed in, so PageView horizontal swipes still work.
-              GestureDetector(
+              // Full-screen image with pinch-to-zoom. Vertical drag-to-dismiss
+              // only participates at 1.0x with a single pointer, so PageView
+              // horizontal swipes still work in both directions.
+              DragToDismissWrapper(
                 key: const Key('viewer-drag-dismiss'),
-                behavior: HitTestBehavior.opaque,
-                onVerticalDragUpdate:
-                    _canDragToDismiss ? _onVerticalDragUpdate : null,
-                onVerticalDragEnd:
-                    _canDragToDismiss ? _onVerticalDragEnd : null,
-                child: Transform.translate(
-                  offset: Offset(0, _dragOffset),
-                  child: PageView.builder(
-                    controller: _pageController,
-                    physics: _zoomGestureLocked
-                        ? const NeverScrollableScrollPhysics()
-                        : const PageScrollPhysics(),
-                    onPageChanged: _onPageChanged,
-                    itemCount: widget.items.length,
-                    itemBuilder: (context, index) {
-                      final currentItem = widget.items[index];
-                      return _buildImageViewer(currentItem, index);
-                    },
-                  ),
+                isZoomed: _zoomGestureLocked,
+                pointerCount: 1,
+                onDragProgress: _onDragProgress,
+                child: PageView.builder(
+                  controller: _pageController,
+                  physics: _zoomGestureLocked
+                      ? const NeverScrollableScrollPhysics()
+                      : const PageScrollPhysics(),
+                  onPageChanged: _onPageChanged,
+                  itemCount: widget.items.length,
+                  itemBuilder: (context, index) {
+                    final currentItem = widget.items[index];
+                    return _buildImageViewer(currentItem, index);
+                  },
                 ),
               ),
 

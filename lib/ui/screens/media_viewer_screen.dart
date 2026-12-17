@@ -13,6 +13,7 @@ import 'package:snap_index/core/media_format.dart';
 import 'package:snap_index/data/models/media_item.dart';
 import 'package:snap_index/data/models/sync_session.dart';
 import 'package:snap_index/state/media_provider.dart';
+import 'package:snap_index/ui/widgets/drag_to_dismiss_wrapper.dart';
 import 'package:snap_index/ui/widgets/zoomable_image.dart';
 import 'package:video_player/video_player.dart';
 
@@ -41,6 +42,10 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   bool _zoomGestureLocked = false;
   int _zoomResetToken = 0;
 
+  /// The controller of the video currently visible on a page, so drag-to-dismiss
+  //  can pause playback (and stop audio) before popping the route.
+  VideoPlayerController? _activeVideoController;
+
   @override
   void initState() {
     super.initState();
@@ -68,6 +73,19 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     setState(() => _zoomGestureLocked = locked);
   }
 
+  /// Registers a video controller so drag-to-dismiss can pause it.
+  void _registerVideoController(VideoPlayerController controller) {
+    if (!mounted) return;
+    setState(() => _activeVideoController = controller);
+  }
+
+  /// Pauses the active video controller (if any) before dismissal so audio
+  /// stops immediately, then returns true to allow the pop.
+  Future<bool> _pauseVideoAndDismiss() async {
+    _activeVideoController?.pause();
+    return true;
+  }
+
   @override
   Widget build(BuildContext context) {
     final item = widget.items[_currentIndex];
@@ -85,17 +103,29 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
             itemBuilder: (context, index) {
               final current = widget.items[index];
               if (current.isVideo) {
-                return _VideoMediaPage(
-                  item: current,
-                  remoteSession: widget.remoteSession,
+                return DragToDismissWrapper(
+                  key: ValueKey('media-video-dismiss-${current.id}'),
+                  isZoomed: false,
+                  pointerCount: 1,
+                  onDismiss: _pauseVideoAndDismiss,
+                  child: _VideoMediaPage(
+                    item: current,
+                    remoteSession: widget.remoteSession,
+                    onControllerReady: _registerVideoController,
+                  ),
                 );
               }
-              return ZoomableImage(
-                key: ValueKey('media-zoom-${current.id}'),
-                resetToken: _zoomResetToken,
-                onZoomLockChanged: (locked) =>
-                    _onZoomLockChanged(index, locked),
-                child: _ImageMediaPage(item: current),
+              return DragToDismissWrapper(
+                key: ValueKey('media-photo-dismiss-${current.id}'),
+                isZoomed: _zoomGestureLocked,
+                pointerCount: 1,
+                child: ZoomableImage(
+                  key: ValueKey('media-zoom-${current.id}'),
+                  resetToken: _zoomResetToken,
+                  onZoomLockChanged: (locked) =>
+                      _onZoomLockChanged(index, locked),
+                  child: _ImageMediaPage(item: current),
+                ),
               );
             },
           ),
@@ -226,10 +256,18 @@ class _ImageMediaPageState extends State<_ImageMediaPage> {
 }
 
 class _VideoMediaPage extends StatefulWidget {
-  const _VideoMediaPage({required this.item, this.remoteSession});
+  const _VideoMediaPage({
+    required this.item,
+    this.remoteSession,
+    this.onControllerReady,
+  });
 
   final MediaItem item;
   final SyncSession? remoteSession;
+
+  /// Called with the initialized controller so the parent can pause it on
+  //  drag-to-dismiss.
+  final void Function(VideoPlayerController)? onControllerReady;
 
   @override
   State<_VideoMediaPage> createState() => _VideoMediaPageState();
@@ -272,6 +310,7 @@ class _VideoMediaPageState extends State<_VideoMediaPage> {
         return;
       }
       setState(() => _controller = controller);
+      widget.onControllerReady?.call(controller);
     } catch (error) {
       if (!mounted) return;
       setState(() => _error = 'Could not play this video.');

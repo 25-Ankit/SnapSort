@@ -1,5 +1,15 @@
-// Diffs platform storage vs DB, processes queue newest-first, reports progress.
+// Two-stage indexing pipeline.
 //
+// Stage 1 (Fast Indexing): OCR + EntityExtractor (regex) + OTP expiry check,
+// upserted into SQLite immediately so screenshots appear and become
+// searchable at full v1.1 speed — never blocked by visual/QR work.
+//
+// Stage 2 (Background Visual Enrichment): ImageAnalyzer (dominant color,
+// luminance, dHash) + QrDecoder (QR only) run asynchronously in low-priority
+// batches after Stage 1 completes, updating existing SQLite rows without
+// blocking Stage 1 progress or the UI.
+//
+// Diffs platform storage vs DB, processes queue newest-first, reports progress.
 // Every new row is classified by the deterministic RuleEngine, and rows that
 // still hold v2 migration defaults are backfilled on each indexing pass.
 
@@ -24,23 +34,37 @@ typedef IndexingProgressCallback = void Function(
   bool isIndexing,
 );
 
+/// How many screenshots Stage 1 upserts per DB transaction.
+const int _stage1BatchSize = 10;
+
+/// How many screenshots Stage 2 enriches per `compute` batch.
+const int _stage2BatchSize = 8;
+
+/// Result of enriching one screenshot's bytes in Stage 2.
+class _Enrichment {
+  const _Enrichment({
+    required this.dominantColor,
+    required this.isDarkTheme,
+    required this.dhash,
+    required this.qrPayload,
+  });
+  final String dominantColor;
+  final bool isDarkTheme;
+  final String dhash;
+  final String qrPayload;
+}
+
 class IndexingService {
   IndexingService(
     this._storage, {
     OcrEngine? ocr,
-    QrPayloadDecoder? qrDecoder,
-    ImageAnalyzer? imageAnalyzer,
     SettingsProvider? settings,
   })  : _ocr = ocr ?? createOcrEngine(),
-        _qrDecoder = qrDecoder ?? const QrPayloadDecoder(),
-        _imageAnalyzer = imageAnalyzer ?? const ImageAnalyzer(),
         _settings = settings;
 
   final ScreenshotStorage _storage;
   final DatabaseService _db = DatabaseService.instance;
   final OcrEngine _ocr;
-  final QrPayloadDecoder _qrDecoder;
-  final ImageAnalyzer _imageAnalyzer;
   final SettingsProvider? _settings;
 
   IndexingProgressCallback? _progressCallback;
@@ -54,6 +78,11 @@ class IndexingService {
   }
 
   /// Main indexing entry point - call on app launch and pull-to-refresh.
+  ///
+  /// Stage 1 indexes OCR + entities + OTP immediately so screenshots appear
+  /// and become searchable at full speed. Stage 2 then enriches visual fields
+  /// (dominantColor, dHash, qrPayload) in the background without blocking
+  /// Stage 1 or the UI.
   Future<void> runIndexing() async {
     _reportProgress(0, 0, true);
 
@@ -93,17 +122,19 @@ class IndexingService {
         ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
 
       final total = unindexed.length;
+
+      // ===== STAGE 1: Fast indexing — OCR + entities + OTP, upsert
+      // immediately so screenshots appear/searchable at full speed. =====
       int processed = 0;
+      final newlyIndexed = <ScreenshotItem>[];
+      _reportProgress(0, total, true);
 
-      _reportProgress(processed, total, true);
-
-      // 7. Process in batches, newest first.
-      for (int i = 0; i < unindexed.length; i += 10) {
-        final batch = unindexed.skip(i).take(10).toList();
+      for (int i = 0; i < unindexed.length; i += _stage1BatchSize) {
+        final batch = unindexed.skip(i).take(_stage1BatchSize).toList();
         final itemsToInsert = <ScreenshotItem>[];
 
         for (final screenshot in batch) {
-          itemsToInsert.add(await _indexOne(screenshot));
+          itemsToInsert.add(await _indexOneFast(screenshot));
 
           // Yield to the event loop between items so scrolling stays smooth.
           await Future.delayed(Duration.zero);
@@ -111,6 +142,7 @@ class IndexingService {
 
         if (itemsToInsert.isNotEmpty) {
           await _db.upsertScreenshots(itemsToInsert);
+          newlyIndexed.addAll(itemsToInsert);
         }
 
         processed += batch.length;
@@ -119,6 +151,11 @@ class IndexingService {
         // Yield to event loop to keep UI responsive.
         await Future.delayed(const Duration(milliseconds: 16));
       }
+
+      // ===== STAGE 2: Background visual enrichment. =====
+      // Runs after Stage 1 so it never blocks screenshots appearing/searchable.
+      // Low priority, batched, throttled; updates existing rows in batches.
+      await _runVisualEnrichment(newlyIndexed);
 
       _reportProgress(total, total, false);
     } catch (e) {
@@ -203,12 +240,97 @@ class IndexingService {
     }
   }
 
+  /// Stage 2: enriches visual fields (dominantColor, isDarkTheme, dHash,
+  /// qrPayload) for [items] in small background batches after Stage 1.
+  ///
+  /// Uses a single `compute()` call per batch (analysis + QR together), so we
+  /// never spawn two isolates per screenshot. Upserts are batched and
+  /// throttled so the DB and UI stay responsive.
+  Future<void> _runVisualEnrichment(List<ScreenshotItem> items) async {
+    if (items.isEmpty) return;
+
+    for (int i = 0; i < items.length; i += _stage2BatchSize) {
+      final batch = items.skip(i).take(_stage2BatchSize).toList();
+
+      // Load bytes for the batch.
+      final bytesList = <Uint8List>[];
+      final valid = <ScreenshotItem>[];
+      for (final item in batch) {
+        try {
+          final bytes = await _storage.loadFileBytes(item.assetId);
+          if (bytes != null && bytes.isNotEmpty) {
+            bytesList.add(bytes);
+            valid.add(item);
+          }
+        } catch (_) {}
+      }
+      if (bytesList.isEmpty) continue;
+
+      // One compute for the whole batch: image analysis + QR decode together.
+      final results = await compute(_enrichBatchInIsolate, bytesList);
+
+      // Merge + upsert in a single transaction.
+      final updates = <ScreenshotItem>[];
+      for (int j = 0; j < valid.length && j < results.length; j++) {
+        final r = results[j];
+        updates.add(valid[j].copyWith(
+          dominantColor: r.dominantColor,
+          isDarkTheme: r.isDarkTheme,
+          dhash: r.dhash,
+          qrPayload: r.qrPayload,
+        ));
+      }
+      if (updates.isNotEmpty) {
+        await _db.upsertScreenshots(updates);
+      }
+
+      // Throttle between batches so we don't hammer the DB / UI, and yield to
+      // the event loop to keep Stage 1 / scrolling smooth.
+      await Future.delayed(const Duration(milliseconds: 40));
+      await Future.delayed(Duration.zero);
+    }
+  }
+
+  /// Single `compute` entry point that enriches every image in [bytesList]
+  /// (image analysis + QR decode) inside one isolate — no nested isolates.
+  Future<List<_Enrichment>> _enrichBatchInIsolate(
+      List<Uint8List> bytesList) async {
+    final results = <_Enrichment>[];
+    for (final bytes in bytesList) {
+      ImageAnalysis analysis;
+      try {
+        analysis = await ImageAnalyzer.analyzeBytes(bytes);
+      } catch (_) {
+        analysis = const ImageAnalysis(
+          dominantColor: ColorBucket.neutral,
+          isDarkTheme: false,
+          dhash: '',
+        );
+      }
+
+      String qrPayload = '';
+      try {
+        qrPayload = await QrPayloadDecoder.decodeBytes(bytes);
+      } catch (_) {
+        qrPayload = '';
+      }
+
+      results.add(_Enrichment(
+        dominantColor: analysis.dominantColor.name,
+        isDarkTheme: analysis.isDarkTheme,
+        dhash: analysis.dhash,
+        qrPayload: qrPayload,
+      ));
+    }
+    return results;
+  }
+
   /// Analyzes an image for dominant color, dark theme, and dHash.
   Future<ImageAnalysis?> _analyzeImage(ScreenshotItem item) async {
     try {
       final bytes = await _storage.loadFileBytes(item.assetId);
       if (bytes == null || bytes.isEmpty) return null;
-      return await _imageAnalyzer.analyze(bytes);
+      return await ImageAnalyzer.analyzeBytes(bytes);
     } catch (_) {
       return null;
     }
@@ -272,9 +394,9 @@ class IndexingService {
     }
   }
 
-  /// Extracts OCR text (when supported), detects URLs/entities, decodes any
-  /// QR/barcode payload offline, analyzes image for color/dHash, and builds a v5 row.
-  Future<ScreenshotItem> _indexOne(StorageScreenshot screenshot) async {
+  /// Stage 1 fast indexing: OCR + EntityExtractor (regex) + OTP expiry check,
+  /// upserted immediately. Visual enrichment (Stage 2) runs separately after.
+  Future<ScreenshotItem> _indexOneFast(StorageScreenshot screenshot) async {
     var text = '';
     var urls = <String>[];
     var path = screenshot.filePath;
@@ -295,26 +417,6 @@ class IndexingService {
     }
 
     final entities = EntityExtractor.extract(text);
-    var qrPayload = '';
-    try {
-      final bytes = await _storage.loadFileBytes(screenshot.id);
-      if (bytes != null && bytes.isNotEmpty) {
-        qrPayload = await _qrDecoder.decode(bytes);
-      }
-    } catch (_) {
-      qrPayload = '';
-    }
-
-    // Analyze image for dominant color, dark theme, and dHash.
-    ImageAnalysis? analysis;
-    try {
-      final bytes = await _storage.loadFileBytes(screenshot.id);
-      if (bytes != null && bytes.isNotEmpty) {
-        analysis = await _imageAnalyzer.analyze(bytes);
-      }
-    } catch (_) {
-      analysis = null;
-    }
 
     // Check for OTP/verification code patterns and auto-flag if enabled.
     int? expiresAt;
@@ -347,10 +449,10 @@ class IndexingService {
       extractedText: text,
       detectedUrls: urls,
       entities: entities,
-      qrPayload: qrPayload,
-      dominantColor: analysis?.dominantColor.name,
-      isDarkTheme: analysis?.isDarkTheme ?? false,
-      dhash: analysis?.dhash,
+      qrPayload: '',
+      dominantColor: null,
+      isDarkTheme: false,
+      dhash: null,
       expiresAt: expiresAt,
     );
   }
@@ -361,7 +463,7 @@ class IndexingService {
     try {
       final bytes = await _storage.loadFileBytes(item.assetId);
       if (bytes == null || bytes.isEmpty) return '';
-      return await _qrDecoder.decode(bytes);
+      return await QrPayloadDecoder.decodeBytes(bytes);
     } catch (_) {
       return '';
     }

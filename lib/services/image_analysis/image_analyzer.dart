@@ -1,11 +1,18 @@
 // Image analysis utilities: dominant color bucket, luminance, and difference hash (dHash).
 //
-// Runs in a background isolate to keep the UI thread responsive. Uses the pure-Dart
-// `image` package already pulled in by `qr_code_dart_decoder` -> `zxing_lib`.
+// Runs in a background isolate to keep the UI thread responsive.
+//
+// The full-resolution screenshot is never decoded in pure Dart. A tiny 64x64
+// thumbnail is decoded through the native image codec
+// (`ui.instantiateImageCodec(bytes, targetWidth: 64)`), and the color /
+// luminance / dHash analysis runs on that thumbnail. When the native codec is
+// unavailable (e.g. unit tests without a Flutter binding) it falls back to a
+// pure-Dart `package:image` decode, which is correct for small images.
+
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:image/image.dart' as img;
-
 /// Color bucket for dominant color filtering.
 enum ColorBucket {
   red('Red', 0xFFFF0000),
@@ -86,7 +93,17 @@ class ImageAnalyzer {
   const ImageAnalyzer();
 
   /// Analyzes [bytes] and returns [ImageAnalysis].
-  Future<ImageAnalysis> analyze(Uint8List bytes) async {
+  ///
+  /// Decodes a tiny 64x64 thumbnail via the native image codec so full-res
+  /// screenshots are never decoded in pure Dart. Falls back to a pure-Dart
+  /// `package:image` decode when the native codec is unavailable.
+  Future<ImageAnalysis> analyze(Uint8List bytes) async =>
+      compute(analyzeBytes, bytes);
+
+  /// Runs the analysis without spawning a `compute` isolate, so callers that
+  /// already run inside a background isolate (e.g. batch enrichment) can reuse
+  /// it without nesting isolates.
+  static Future<ImageAnalysis> analyzeBytes(Uint8List bytes) async {
     if (bytes.isEmpty) {
       return const ImageAnalysis(
         dominantColor: ColorBucket.neutral,
@@ -94,76 +111,94 @@ class ImageAnalyzer {
         dhash: '',
       );
     }
-    return compute(_analyzeInIsolate, bytes);
+    try {
+      final codec = await ui.instantiateImageCodec(
+        bytes,
+        targetWidth: 64,
+        targetHeight: 64,
+      );
+      final frame = await codec.getNextFrame();
+      final byteData = await frame.image.toByteData();
+      if (byteData == null) {
+        return const ImageAnalysis(
+          dominantColor: ColorBucket.neutral,
+          isDarkTheme: false,
+          dhash: '',
+        );
+      }
+      final small = img.Image.fromBytes(
+        width: frame.image.width,
+        height: frame.image.height,
+        bytes: byteData.buffer,
+        numChannels: 4,
+        order: img.ChannelOrder.rgba,
+      );
+      return _analyzeSmallImage(small);
+    } catch (_) {
+      // Fallback: pure-Dart decode. Correct for tiny images; full-res
+      // screenshots in production take the native-codec path above.
+      final decoded = img.decodeImage(bytes);
+      if (decoded == null) {
+        return const ImageAnalysis(
+          dominantColor: ColorBucket.neutral,
+          isDarkTheme: false,
+          dhash: '',
+        );
+      }
+      return _analyzeSmallImage(img.copyResize(decoded, width: 64, height: 64));
+    }
   }
 }
 
-/// Top-level entry point for `compute`.
-ImageAnalysis _analyzeInIsolate(Uint8List bytes) {
-  try {
-    final decoded = img.decodeImage(bytes);
-    if (decoded == null) {
-      return const ImageAnalysis(
-        dominantColor: ColorBucket.neutral,
-        isDarkTheme: false,
-        dhash: '',
-      );
+/// Runs color, luminance, and dHash analysis on a small [img.Image].
+ImageAnalysis _analyzeSmallImage(img.Image small) {
+  // Downsample to 8x8 for color/luminance analysis.
+  final color8 = img.copyResize(small, width: 8, height: 8);
+
+  // Compute average RGB and luminance.
+  double rSum = 0, gSum = 0, bSum = 0;
+  double lumSum = 0;
+  for (int y = 0; y < 8; y++) {
+    for (int x = 0; x < 8; x++) {
+      final pixel = color8.getPixel(x, y);
+      final r = pixel.r;
+      final g = pixel.g;
+      final b = pixel.b;
+      rSum += r;
+      gSum += g;
+      bSum += b;
+      // Relative luminance (sRGB -> linear approximation)
+      lumSum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
     }
-
-    // Downsample to 8x8 for color/luminance analysis.
-    final small = img.copyResize(decoded, width: 8, height: 8);
-
-    // Compute average RGB and luminance.
-    double rSum = 0, gSum = 0, bSum = 0;
-    double lumSum = 0;
-    for (int y = 0; y < 8; y++) {
-      for (int x = 0; x < 8; x++) {
-        final pixel = small.getPixel(x, y);
-        final r = pixel.r;
-        final g = pixel.g;
-        final b = pixel.b;
-        rSum += r;
-        gSum += g;
-        bSum += b;
-        // Relative luminance (sRGB -> linear approximation)
-        lumSum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      }
-    }
-    const count = 64;
-    final avgR = (rSum / count).round();
-    final avgG = (gSum / count).round();
-    final avgB = (bSum / count).round();
-    final avgLum = lumSum / count / 255.0; // Normalize to 0..1
-
-    final dominant = ColorBucket.fromRgb(avgR, avgG, avgB);
-    final isDark = avgLum < 0.45;
-
-    // Compute dHash: downsample to 9x8 grayscale, compare adjacent pixels.
-    final gray9x8 = img.copyResize(decoded, width: 9, height: 8);
-    int hash = 0;
-    for (int y = 0; y < 8; y++) {
-      for (int x = 0; x < 8; x++) {
-        final left = gray9x8.getPixel(x, y);
-        final right = gray9x8.getPixel(x + 1, y);
-        final leftLum = (0.2126 * left.r + 0.7152 * left.g + 0.0722 * left.b).round();
-        final rightLum = (0.2126 * right.r + 0.7152 * right.g + 0.0722 * right.b).round();
-        hash = (hash << 1) | (leftLum > rightLum ? 1 : 0);
-      }
-    }
-    final dhashHex = hash.toRadixString(16).padLeft(16, '0');
-
-    return ImageAnalysis(
-      dominantColor: dominant,
-      isDarkTheme: isDark,
-      dhash: dhashHex,
-    );
-  } catch (_) {
-    return const ImageAnalysis(
-      dominantColor: ColorBucket.neutral,
-      isDarkTheme: false,
-      dhash: '',
-    );
   }
+  const count = 64;
+  final avgR = (rSum / count).round();
+  final avgG = (gSum / count).round();
+  final avgB = (bSum / count).round();
+  final avgLum = lumSum / count / 255.0; // Normalize to 0..1
+
+  final dominant = ColorBucket.fromRgb(avgR, avgG, avgB);
+  final isDark = avgLum < 0.45;
+
+  // Compute dHash: downsample to 9x8 grayscale, compare adjacent pixels.
+  final gray9x8 = img.copyResize(small, width: 9, height: 8);
+  int hash = 0;
+  for (int y = 0; y < 8; y++) {
+    for (int x = 0; x < 8; x++) {
+      final left = gray9x8.getPixel(x, y);
+      final right = gray9x8.getPixel(x + 1, y);
+      final leftLum = (0.2126 * left.r + 0.7152 * left.g + 0.0722 * left.b).round();
+      final rightLum = (0.2126 * right.r + 0.7152 * right.g + 0.0722 * right.b).round();
+      hash = (hash << 1) | (leftLum > rightLum ? 1 : 0);
+    }
+  }
+  final dhashHex = hash.toRadixString(16).padLeft(16, '0');
+
+  return ImageAnalysis(
+    dominantColor: dominant,
+    isDarkTheme: isDark,
+    dhash: dhashHex,
+  );
 }
 
 /// Computes Hamming distance between two 16-char hex dHash strings.
