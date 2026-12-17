@@ -71,10 +71,6 @@ class _HomeScreenState extends State<HomeScreen>
   /// one-finger Smart Folders drawer swipe that follows a pinch.
   bool _pinchActive = false;
 
-  /// Set after a pinch until the next fresh touch, so the trailing one-finger
-  /// drag-end event cannot open the Smart Folders drawer.
-  bool _pinchOccurred = false;
-
   /// Index of the screenshot that keyboard navigation currently targets.
   int _focusedIndex = 0;
 
@@ -330,19 +326,6 @@ class _HomeScreenState extends State<HomeScreen>
     await context.read<ScreenshotProvider>().refresh();
   }
 
-  /// Left-to-right swipe opens Smart Folders on compact screens. A 64px edge
-  /// drag area keeps this from fighting Android's system back gesture.
-  void _handleDrawerSwipe(DragEndDetails details) {
-    if (!(_settings?.swipeDrawerEnabled ?? true)) return;
-    if (_isWide || _pinchActive || _pinchOccurred) return;
-    final velocity = details.primaryVelocity ?? 0;
-    if (velocity <= 300) return;
-    final scaffold = _scaffoldKey.currentState;
-    if (scaffold != null && !scaffold.isDrawerOpen) {
-      scaffold.openDrawer();
-    }
-  }
-
   void _onGridColumnsChanged(int next) {
     final clamped = next.clamp(_minColumns, _maxColumns).toInt();
     if (clamped == _gridColumns) return;
@@ -354,14 +337,14 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   void _onPinchActiveChanged(bool active) {
-    if (active) _pinchOccurred = true;
     if (_pinchActive == active) return;
     _pinchActive = active;
     widget.tabSwipeLock?.value = active;
   }
 
   void _onGridGestureStart() {
-    _pinchOccurred = false;
+    // Retained as the PinchToResizeGrid onGestureStart hook; no-op now that
+    // drawer drag-to-open is disabled.
   }
 
   Widget _wrapPinch(Widget child) {
@@ -527,8 +510,11 @@ class _HomeScreenState extends State<HomeScreen>
     final isCompact = MediaQuery.of(context).size.width < 800;
     return Scaffold(
       key: _scaffoldKey,
-      // Drawer for compact screens (< 800px)
+      // Drawer for compact screens (< 800px). Drag-to-open is disabled so it
+      // never intercepts left-to-right swipes meant for the tab PageView;
+      // Smart Folders open via the top-left menu button instead.
       drawer: isCompact ? const SmartSidebar() : null,
+      drawerEnableOpenDragGesture: false,
       drawerEdgeDragWidth: isCompact ? 64 : null,
       body: Consumer<ScreenshotProvider>(
         builder: (context, provider, _) {
@@ -540,7 +526,10 @@ class _HomeScreenState extends State<HomeScreen>
               autofocus: true,
               child: GestureDetector(
                 behavior: HitTestBehavior.translucent,
-                onHorizontalDragEnd: isCompact ? _handleDrawerSwipe : null,
+                // Drawer drag-to-open is disabled (drawerEnableOpenDragGesture:
+                // false above) so horizontal swipes always drive the tab
+                // PageView; Smart Folders open via the top-left menu button.
+                onHorizontalDragEnd: null,
                 child: Column(
                   children: [
                     if (provider.errorMessage != null)
@@ -1515,8 +1504,10 @@ class _HomeScreenState extends State<HomeScreen>
   void _openViewer(ScreenshotProvider provider, int index) {
     Navigator.push(
       context,
-      MaterialPageRoute(
-        builder: (_) => ViewerScreen(
+      PageRouteBuilder<void>(
+        opaque: false,
+        pageBuilder: (context, animation, secondaryAnimation) =>
+            ViewerScreen(
           initialIndex: index,
           items: provider.items,
           clipboardService: _clipboard,

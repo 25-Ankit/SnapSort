@@ -395,8 +395,10 @@ class _MediaScreenState extends State<MediaScreen>
   void _openViewer(MediaProvider provider, int index) {
     final items = List<MediaItem>.unmodifiable(provider.items);
     Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => MediaViewerScreen(
+      PageRouteBuilder<void>(
+        opaque: false,
+        pageBuilder: (context, animation, secondaryAnimation) =>
+            MediaViewerScreen(
           items: items,
           initialIndex: index,
         ),
