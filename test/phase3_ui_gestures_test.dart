@@ -11,10 +11,12 @@ import 'package:provider/provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:sqlite3/open.dart';
 import 'package:snap_index/core/constants.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:snap_index/data/database_service.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
+import 'package:snap_index/state/settings_provider.dart';
 import 'package:snap_index/ui/screens/home_screen.dart';
 import 'package:snap_index/ui/widgets/smart_sidebar.dart';
 
@@ -121,11 +123,15 @@ Future<ScreenshotProvider> _prepareProvider(
   WidgetTester tester, {
   required List<ScreenshotItem> items,
   required _FakeStorage storage,
+  bool autoIndex = false,
 }) async {
   late ScreenshotProvider provider;
   await _realAsync(tester, () async {
     await DatabaseService.instance.upsertScreenshots(items);
-    provider = ScreenshotProvider(storage: storage);
+    final settings = SettingsProvider();
+    await settings.load();
+    await settings.setAutoIndexNewScreenshots(autoIndex);
+    provider = ScreenshotProvider(storage: storage, settings: settings);
     provider.useDatabaseForTesting(DatabaseService.instance);
     await provider.initialize();
   });
@@ -219,6 +225,7 @@ void _pinch(
 
 void main() {
   setUpAll(() {
+    SharedPreferences.setMockInitialValues({});
     sqfliteFfiInit();
     databaseFactory = createDatabaseFactoryFfi(ffiInit: _ffiInit);
   });

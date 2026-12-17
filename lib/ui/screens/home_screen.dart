@@ -7,8 +7,10 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:snap_index/core/constants.dart';
 import 'package:snap_index/core/date_grouping.dart';
+import 'package:snap_index/data/database_service.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/smart_filter.dart';
+import 'package:snap_index/services/image_analysis/image_analyzer.dart';
 import 'package:snap_index/services/desktop/clipboard_service.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 import 'package:snap_index/services/voice/voice_input_service.dart';
@@ -79,6 +81,19 @@ class _HomeScreenState extends State<HomeScreen>
   /// Set from the actual layout constraints during build.
   bool _layoutIsWide = false;
 
+  // Quick filter state
+  bool _filterHasLink = false;
+  bool _filterHasNote = false;
+  bool _filterHasQr = false;
+  bool _filterThisWeek = false;
+  bool _filterUntagged = false;
+  String? _filterDominantColor;
+  bool? _filterIsDarkTheme;
+
+  // Saved searches
+  List<SavedSearch> _savedSearches = [];
+  bool _savedSearchesLoading = false;
+
   bool get _isWide => _layoutIsWide;
   int get _minColumns => 2;
   int get _maxColumns => 5;
@@ -93,6 +108,22 @@ class _HomeScreenState extends State<HomeScreen>
       return null;
     }
   }
+
+  /// Whether any quick/visual filter is active (shows "Pin Search" button).
+  bool get _hasActiveQuickFilters =>
+      _filterHasLink ||
+      _filterHasNote ||
+      _filterHasQr ||
+      _filterThisWeek ||
+      _filterUntagged ||
+      _filterDominantColor != null ||
+      _filterIsDarkTheme != null;
+
+  /// Whether the "Pin Search" button should be shown.
+  bool get _showPinSearchButton =>
+      _hasActiveQuickFilters ||
+      context.read<ScreenshotProvider>().searchQuery.isNotEmpty ||
+      context.read<ScreenshotProvider>().smartFilter.hasActiveFilters;
 
   @override
   bool get wantKeepAlive => true;
@@ -174,6 +205,7 @@ class _HomeScreenState extends State<HomeScreen>
         _permissionLoading = false;
       });
       _maybeStartIndexing();
+      unawaited(_loadSavedSearches());
     } catch (e) {
       if (!mounted) return;
       provider.reportError('Initialization failed: $e');
@@ -181,6 +213,22 @@ class _HomeScreenState extends State<HomeScreen>
         _permissionState = StoragePermissionStatus.denied;
         _permissionLoading = false;
       });
+    }
+  }
+
+  Future<void> _loadSavedSearches() async {
+    if (!mounted) return;
+    setState(() => _savedSearchesLoading = true);
+    try {
+      final searches = await context.read<ScreenshotProvider>().getSavedSearches();
+      if (!mounted) return;
+      setState(() {
+        _savedSearches = searches;
+        _savedSearchesLoading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _savedSearchesLoading = false);
     }
   }
 
@@ -497,6 +545,14 @@ class _HomeScreenState extends State<HomeScreen>
                   children: [
                     if (provider.errorMessage != null)
                       _buildErrorBanner(provider),
+                    // Expired screenshots cleanup banner
+                    if (provider.expiredCount > 0) _buildExpiredBanner(provider),
+                    // Saved searches cards (only on Home, not when searching/filtering)
+                    if (_savedSearches.isNotEmpty &&
+                        !provider.searchQuery.isNotEmpty &&
+                        !provider.smartFilter.hasActiveFilters &&
+                        !_hasActiveQuickFilters)
+                      _buildSavedSearchesSection(),
                     Expanded(child: _buildBody(provider)),
                   ],
                 ),
@@ -504,6 +560,183 @@ class _HomeScreenState extends State<HomeScreen>
             ),
           );
         },
+      ),
+    );
+  }
+
+  Widget _buildExpiredBanner(ScreenshotProvider provider) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      color: Theme.of(context).colorScheme.tertiaryContainer,
+      child: Row(
+        children: [
+          Icon(
+            Icons.cleaning_services_outlined,
+            color: Theme.of(context).colorScheme.onTertiaryContainer,
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              'Clean Up Expired (${provider.expiredCount})',
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: Theme.of(context).colorScheme.onTertiaryContainer,
+                    fontWeight: FontWeight.w500,
+                  ),
+            ),
+          ),
+          TextButton(
+            key: const Key('cleanup-expired-button'),
+            onPressed: () async {
+              final deleted = await provider.deleteExpiredScreenshots();
+              if (!mounted) return;
+              _showMessage('Deleted $deleted expired screenshot(s)');
+            },
+            child: Text(
+              'Review & Delete',
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.onTertiaryContainer,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSavedSearchesSection() {
+    if (_savedSearchesLoading) {
+      return const Padding(
+        padding: EdgeInsets.all(16),
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+            child: Text(
+              'Pinned Searches',
+              style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
+          ),
+          SizedBox(
+            height: 90,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: _savedSearches.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 12),
+              itemBuilder: (context, index) {
+                final search = _savedSearches[index];
+                return _SavedSearchCard(
+                  key: ValueKey('saved-search-${search.id}'),
+                  search: search,
+                  onTap: () => _applySavedSearch(search),
+                  onLongPress: () => _showSavedSearchOptions(search),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _applySavedSearch(SavedSearch search) {
+    final provider = context.read<ScreenshotProvider>();
+    _searchController.text = search.query;
+    provider.setSearchQuery(search.query);
+
+    // Apply filters from saved search
+    final filters = search.filters;
+    if (filters['hasLink'] == true) _filterHasLink = true;
+    if (filters['hasNote'] == true) _filterHasNote = true;
+    if (filters['hasQr'] == true) _filterHasQr = true;
+    if (filters['thisWeek'] == true) _filterThisWeek = true;
+    if (filters['untagged'] == true) _filterUntagged = true;
+    if (filters['dominantColor'] != null) _filterDominantColor = filters['dominantColor'];
+    if (filters['isDarkTheme'] != null) _filterIsDarkTheme = filters['isDarkTheme'];
+
+    _applyQuickFilters(provider);
+    setState(() {});
+  }
+
+  Future<void> _showSavedSearchOptions(SavedSearch search) async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.edit),
+              title: const Text('Rename'),
+              onTap: () => Navigator.pop(context, 'rename'),
+            ),
+            ListTile(
+              leading: Icon(Icons.delete, color: Theme.of(context).colorScheme.error),
+              title: Text('Delete',
+                  style: TextStyle(color: Theme.of(context).colorScheme.error)),
+              onTap: () => Navigator.pop(context, 'delete'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (action == 'rename') {
+      final newName = await _showRenameDialog(search.name);
+      if (newName != null && mounted) {
+        await context.read<ScreenshotProvider>().renameSavedSearch(search.id, newName);
+        unawaited(_loadSavedSearches());
+      }
+    } else if (action == 'delete') {
+      if (!mounted) return;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Delete Pinned Search?'),
+          content: Text('Remove "${search.name}" from pinned searches?'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              style: FilledButton.styleFrom(backgroundColor: Theme.of(context).colorScheme.error),
+              child: const Text('Delete'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted) return;
+      if (confirmed == true) {
+        await context.read<ScreenshotProvider>().deleteSavedSearch(search.id);
+        if (!mounted) return;
+        unawaited(_loadSavedSearches());
+      }
+    }
+  }
+
+  Future<String?> _showRenameDialog(String currentName) async {
+    final controller = TextEditingController(text: currentName);
+    return showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Rename Pinned Search'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: 'Name'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(context, controller.text.trim()), child: const Text('Save')),
+        ],
       ),
     );
   }
@@ -578,7 +811,7 @@ class _HomeScreenState extends State<HomeScreen>
                         ),
                       ],
                       bottom: PreferredSize(
-                        preferredSize: const Size.fromHeight(120),
+                        preferredSize: const Size.fromHeight(160),
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
@@ -659,7 +892,7 @@ class _HomeScreenState extends State<HomeScreen>
                   ),
                 ],
                 bottom: PreferredSize(
-                  preferredSize: const Size.fromHeight(120),
+                  preferredSize: const Size.fromHeight(160),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -810,44 +1043,305 @@ class _HomeScreenState extends State<HomeScreen>
   /// Quick filter chips (All, Has Links, Recent) that toggle the smart filter.
   Widget _buildQuickFilterChips(ScreenshotProvider provider) {
     final filter = provider.smartFilter;
-    return SizedBox(
-      height: 48,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            children: [
-              Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: FilterChip(
-                  label: const Text(AppConstants.filterAll),
-                  selected: !filter.hasActiveFilters,
-                  onSelected: (_) => provider.clearFilters(),
-                  showCheckmark: false,
-                ),
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // Row 1: Primary filter chips
+        SizedBox(
+          height: 44,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: FilterChip(
+                      label: const Text(AppConstants.filterAll),
+                      selected: !filter.hasActiveFilters &&
+                          !_hasActiveQuickFilters,
+                      onSelected: (_) {
+                        provider.clearFilters();
+                        _clearQuickFilters();
+                      },
+                      showCheckmark: false,
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: FilterChip(
+                      label: const Text(AppConstants.filterHasLinks),
+                      selected: filter.hasLinks,
+                      onSelected: (selected) => provider.setHasLinks(selected),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: FilterChip(
+                      label: const Text(AppConstants.filterRecent),
+                      selected: filter.recentOnly,
+                      onSelected: (selected) => provider.setRecentOnly(selected),
+                    ),
+                  ),
+                  // Pin Search button when query or filter is active
+                  if (_showPinSearchButton)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ActionChip(
+                        key: const Key('pin-search-button'),
+                        avatar: const Icon(Icons.push_pin, size: 16),
+                        label: const Text('Pin Search'),
+                        onPressed: _showSaveSearchDialog,
+                      ),
+                    ),
+                ],
               ),
-              Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: FilterChip(
-                  label: const Text(AppConstants.filterHasLinks),
-                  selected: filter.hasLinks,
-                  onSelected: (selected) => provider.setHasLinks(selected),
-                ),
+            ),
+          ),
+        ),
+        // Row 2: Quick filters (Has Link, Has Note, Has QR, This Week, Untagged)
+        SizedBox(
+          height: 40,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  _buildQuickFilterChip(
+                    label: 'Has Link',
+                    selected: _filterHasLink,
+                    onSelected: (v) => setState(() => _filterHasLink = v),
+                    onChanged: () => _applyQuickFilters(provider),
+                  ),
+                  _buildQuickFilterChip(
+                    label: 'Has Note',
+                    selected: _filterHasNote,
+                    onSelected: (v) => setState(() => _filterHasNote = v),
+                    onChanged: () => _applyQuickFilters(provider),
+                  ),
+                  _buildQuickFilterChip(
+                    label: 'Has QR',
+                    selected: _filterHasQr,
+                    onSelected: (v) => setState(() => _filterHasQr = v),
+                    onChanged: () => _applyQuickFilters(provider),
+                  ),
+                  _buildQuickFilterChip(
+                    label: 'This Week',
+                    selected: _filterThisWeek,
+                    onSelected: (v) => setState(() => _filterThisWeek = v),
+                    onChanged: () => _applyQuickFilters(provider),
+                  ),
+                  _buildQuickFilterChip(
+                    label: 'Untagged',
+                    selected: _filterUntagged,
+                    onSelected: (v) => setState(() => _filterUntagged = v),
+                    onChanged: () => _applyQuickFilters(provider),
+                  ),
+                ],
               ),
-              Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: FilterChip(
-                  label: const Text(AppConstants.filterRecent),
-                  selected: filter.recentOnly,
-                  onSelected: (selected) => provider.setRecentOnly(selected),
-                ),
+            ),
+          ),
+        ),
+        // Row 3: Dominant Color swatches + Light/Dark toggle
+        SizedBox(
+          height: 40,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  Text('Color: ',
+                      style: Theme.of(context).textTheme.labelSmall),
+                  ...ColorBucket.all.map((bucket) => _buildColorSwatch(bucket)),
+                  const SizedBox(width: 16),
+                  Text('Theme: ',
+                      style: Theme.of(context).textTheme.labelSmall),
+                  _buildThemeToggleChip(
+                    label: 'Light',
+                    selected: _filterIsDarkTheme == false,
+                    onSelected: (v) => setState(() {
+                      _filterIsDarkTheme = v ? false : null;
+                      _applyQuickFilters(provider);
+                    }),
+                  ),
+                  _buildThemeToggleChip(
+                    label: 'Dark',
+                    selected: _filterIsDarkTheme == true,
+                    onSelected: (v) => setState(() {
+                      _filterIsDarkTheme = v ? true : null;
+                      _applyQuickFilters(provider);
+                    }),
+                  ),
+                ],
               ),
-            ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildQuickFilterChip({
+    required String label,
+    required bool selected,
+    required ValueChanged<bool> onSelected,
+    required VoidCallback onChanged,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(right: 8),
+      child: FilterChip(
+        label: Text(label, style: const TextStyle(fontSize: 12)),
+        selected: selected,
+        onSelected: (v) {
+          onSelected(v);
+          onChanged();
+        },
+        showCheckmark: false,
+        visualDensity: VisualDensity.compact,
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+      ),
+    );
+  }
+
+  Widget _buildColorSwatch(ColorBucket bucket) {
+    final isSelected = _filterDominantColor == bucket.name;
+    final color = Color(bucket.swatch);
+    final luminance = color.computeLuminance();
+    final textColor = luminance > 0.5 ? Colors.black : Colors.white;
+
+    return Padding(
+      padding: const EdgeInsets.only(right: 6),
+      child: InkWell(
+        onTap: () {
+          setState(() {
+            _filterDominantColor = isSelected ? null : bucket.name;
+            _applyQuickFilters(context.read<ScreenshotProvider>());
+          });
+        },
+        borderRadius: BorderRadius.circular(16),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(
+            color: color,
+            borderRadius: BorderRadius.circular(16),
+            border: isSelected
+                ? Border.all(color: Theme.of(context).colorScheme.primary, width: 2)
+                : Border.all(color: Colors.transparent),
+          ),
+          child: Text(
+            bucket.label,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w500,
+              color: textColor,
+            ),
           ),
         ),
       ),
     );
+  }
+
+  Widget _buildThemeToggleChip({
+    required String label,
+    required bool selected,
+    required ValueChanged<bool> onSelected,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(right: 8),
+      child: FilterChip(
+        label: Text(label, style: const TextStyle(fontSize: 12)),
+        selected: selected,
+        onSelected: onSelected,
+        showCheckmark: false,
+        visualDensity: VisualDensity.compact,
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+      ),
+    );
+  }
+
+  void _clearQuickFilters() {
+    setState(() {
+      _filterHasLink = false;
+      _filterHasNote = false;
+      _filterHasQr = false;
+      _filterThisWeek = false;
+      _filterUntagged = false;
+      _filterDominantColor = null;
+      _filterIsDarkTheme = null;
+    });
+  }
+
+  void _applyQuickFilters(ScreenshotProvider provider) {
+    provider.searchWithFilters(
+      hasLink: _filterHasLink,
+      hasNote: _filterHasNote,
+      hasQr: _filterHasQr,
+      thisWeek: _filterThisWeek,
+      untagged: _filterUntagged,
+      dominantColor: _filterDominantColor,
+      isDarkTheme: _filterIsDarkTheme,
+    );
+  }
+
+  Future<void> _showSaveSearchDialog() async {
+    final provider = context.read<ScreenshotProvider>();
+    final nameController = TextEditingController();
+    final formKey = GlobalKey<FormState>();
+
+    final result = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Pin Search'),
+        content: Form(
+          key: formKey,
+          child: TextFormField(
+            controller: nameController,
+            autofocus: true,
+            decoration: const InputDecoration(
+              labelText: 'Search Name',
+              hintText: 'e.g., Receipts this week',
+            ),
+            validator: (value) {
+              if (value == null || value.trim().isEmpty) {
+                return 'Please enter a name';
+              }
+              return null;
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (formKey.currentState?.validate() == true) {
+                Navigator.pop(context, nameController.text.trim());
+              }
+            },
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+
+    if (result != null && mounted) {
+      try {
+        await provider.saveSearch(
+          name: result,
+          sortOrder: 'date_desc',
+          gridColumns: _gridColumns,
+        );
+        unawaited(_loadSavedSearches());
+        _showMessage('Search pinned: $result');
+      } catch (e) {
+        _showMessage('Failed to pin search: $e');
+      }
+    }
   }
 
   /// Active smart filter chips (shown when filters are applied)
@@ -1049,6 +1543,84 @@ class _ActiveFilterChip extends StatelessWidget {
       labelStyle: TextStyle(
         color: Theme.of(context).colorScheme.onPrimaryContainer,
         fontWeight: FontWeight.w500,
+      ),
+    );
+  }
+}
+
+class _SavedSearchCard extends StatelessWidget {
+  const _SavedSearchCard({
+    required this.search,
+    required this.onTap,
+    required this.onLongPress,
+    super.key,
+  });
+
+  final SavedSearch search;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 200,
+      child: Card(
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          onLongPress: onLongPress,
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.push_pin, size: 16),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        search.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                if (search.query.isNotEmpty)
+                  Text(
+                    'Query: ${search.query}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                  ),
+                const Spacer(),
+                Row(
+                  children: [
+                    Icon(
+                      Icons.filter_list,
+                      size: 14,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      '${search.matchCount} matches',
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                            color: Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

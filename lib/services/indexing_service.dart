@@ -4,6 +4,7 @@
 // still hold v2 migration defaults are backfilled on each indexing pass.
 
 import 'package:flutter/foundation.dart';
+import 'package:snap_index/core/constants.dart';
 import 'package:snap_index/data/database_service.dart';
 import 'package:snap_index/data/models/extracted_entity.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
@@ -15,6 +16,7 @@ import 'package:snap_index/services/ocr/ocr_factory.dart';
 import 'package:snap_index/services/ocr/url_extractor.dart';
 import 'package:snap_index/services/qr/qr_decoder.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
+import 'package:snap_index/state/settings_provider.dart';
 
 typedef IndexingProgressCallback = void Function(
   int processed,
@@ -28,15 +30,18 @@ class IndexingService {
     OcrEngine? ocr,
     QrPayloadDecoder? qrDecoder,
     ImageAnalyzer? imageAnalyzer,
+    SettingsProvider? settings,
   })  : _ocr = ocr ?? createOcrEngine(),
         _qrDecoder = qrDecoder ?? const QrPayloadDecoder(),
-        _imageAnalyzer = imageAnalyzer ?? const ImageAnalyzer();
+        _imageAnalyzer = imageAnalyzer ?? const ImageAnalyzer(),
+        _settings = settings;
 
   final ScreenshotStorage _storage;
   final DatabaseService _db = DatabaseService.instance;
   final OcrEngine _ocr;
   final QrPayloadDecoder _qrDecoder;
   final ImageAnalyzer _imageAnalyzer;
+  final SettingsProvider? _settings;
 
   IndexingProgressCallback? _progressCallback;
 
@@ -311,6 +316,20 @@ class IndexingService {
       analysis = null;
     }
 
+    // Check for OTP/verification code patterns and auto-flag if enabled.
+    int? expiresAt;
+    if (_settings?.autoFlagOtp == true) {
+      final otpMatch = AppConstants.otpRegex.hasMatch(text);
+      final digitCodeRegex = RegExp(r'\b\d{4,6}\b');
+      final hasDigitCode = digitCodeRegex.hasMatch(text);
+      final verificationKeywords = RegExp(r'\b(otp|verification|code|pin|auth|one[- ]?time)\b', caseSensitive: false);
+      final hasVerificationContext = verificationKeywords.hasMatch(text);
+
+      if (otpMatch || (hasDigitCode && hasVerificationContext)) {
+        expiresAt = DateTime.now().add(const Duration(hours: 24)).millisecondsSinceEpoch;
+      }
+    }
+
     return ScreenshotItem.create(
       assetId: screenshot.id,
       filePath: screenshot.filePath,
@@ -332,6 +351,7 @@ class IndexingService {
       dominantColor: analysis?.dominantColor.name,
       isDarkTheme: analysis?.isDarkTheme ?? false,
       dhash: analysis?.dhash,
+      expiresAt: expiresAt,
     );
   }
 

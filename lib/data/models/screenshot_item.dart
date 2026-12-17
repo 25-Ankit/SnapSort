@@ -215,6 +215,7 @@ class ScreenshotItem {
     String? dominantColor,
     bool? isDarkTheme,
     String? dhash,
+    int? expiresAt,
   }) {
     return ScreenshotItem(
       assetId: assetId,
@@ -236,6 +237,7 @@ class ScreenshotItem {
       dominantColor: dominantColor,
       isDarkTheme: isDarkTheme ?? false,
       dhash: dhash,
+      expiresAt: expiresAt,
     );
   }
 

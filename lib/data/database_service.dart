@@ -25,6 +25,47 @@ class SourceAppCount {
   final int count;
 }
 
+/// Persisted saved search with live match count.
+class SavedSearch {
+  SavedSearch({
+    required this.id,
+    required this.name,
+    required this.query,
+    required this.filters,
+    required this.sortOrder,
+    required this.gridColumns,
+    required this.createdAt,
+    this.matchCount = 0,
+  });
+
+  final int id;
+  final String name;
+  final String query;
+  final Map<String, dynamic> filters;
+  final String sortOrder;
+  final int gridColumns;
+  final int createdAt;
+  int matchCount;
+
+  factory SavedSearch.fromMap(Map<String, dynamic> map) {
+    Map<String, dynamic> filters = {};
+    try {
+      filters = jsonDecode(map['filters_json'] as String? ?? '{}') as Map<String, dynamic>;
+    } catch (_) {
+      filters = {};
+    }
+    return SavedSearch(
+      id: map['id'] as int,
+      name: map['name'] as String,
+      query: map['query'] as String? ?? '',
+      filters: filters,
+      sortOrder: map['sort_order'] as String? ?? 'date_desc',
+      gridColumns: map['grid_columns'] as int? ?? 3,
+      createdAt: map['created_at'] as int,
+    );
+  }
+}
+
 /// Which virtual-table implementation is backing `screenshots_fts`.
 enum FtsKind { fts5, fts4 }
 
@@ -582,7 +623,7 @@ class DatabaseService {
   /// otherwise cause a SQLite syntax error in FTS4 or FTS5.
   static String sanitizeFtsQuery(String input) {
     return input
-        .replaceAll(RegExp(r'''[\*"'#\-\(\)\:\^]'''), ' ')
+        .replaceAll(RegExp(r'''[\*"'#\-\(\)\:\^@\/=]'''), ' ')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
   }
@@ -1187,5 +1228,282 @@ class DatabaseService {
     if (query.trim().isEmpty) return null;
     final tokens = await getIndexedTokens();
     return SearchSuggestion.suggest(query, tokens);
+  }
+
+  /// Insert a new saved search.
+  Future<int> insertSavedSearch({
+    required String name,
+    required String query,
+    required Map<String, dynamic> filters,
+    required String sortOrder,
+    required int gridColumns,
+  }) async {
+    final db = await database;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final filtersJson = jsonEncode(filters);
+    return await db.insert('saved_searches', {
+      'name': name,
+      'query': query,
+      'filters_json': filtersJson,
+      'sort_order': sortOrder,
+      'grid_columns': gridColumns,
+      'created_at': now,
+    });
+  }
+
+  /// Get all saved searches with live match counts.
+  Future<List<SavedSearch>> getSavedSearches() async {
+    final db = await database;
+    final maps = await db.query(
+      'saved_searches',
+      orderBy: 'created_at DESC',
+    );
+    final searches = maps.map(SavedSearch.fromMap).toList();
+
+    // Evaluate count for each saved search
+    for (final search in searches) {
+      search.matchCount = await _evaluateSavedSearchCount(search);
+    }
+    return searches;
+  }
+
+  /// Rename a saved search.
+  Future<void> renameSavedSearch(int id, String newName) async {
+    final db = await database;
+    await db.rawUpdate(
+      'UPDATE saved_searches SET name = ? WHERE id = ?',
+      [newName, id],
+    );
+  }
+
+  /// Delete a saved search.
+  Future<void> deleteSavedSearch(int id) async {
+    final db = await database;
+    await db.rawDelete('DELETE FROM saved_searches WHERE id = ?', [id]);
+  }
+
+  /// Internal: evaluates match count for a saved search.
+  Future<int> _evaluateSavedSearchCount(SavedSearch search) async {
+    // Build where clause from filters
+    final where = <String>[];
+    final args = <Object?>[];
+
+    final filters = search.filters;
+    final db = await database;
+
+    if (filters['hasLink'] == true) {
+      where.add('has_links = 1');
+    }
+    if (filters['hasNote'] == true) {
+      where.add('note != ?');
+      args.add('');
+    }
+    if (filters['hasQr'] == true) {
+      where.add('qr_payload != ?');
+      args.add('');
+    }
+    if (filters['thisWeek'] == true) {
+      where.add('created_at >= ?');
+      args.add(DateTime.now().subtract(const Duration(days: 7)).millisecondsSinceEpoch);
+    }
+    if (filters['untagged'] == true) {
+      where.add("(tags = '[]' OR tags = '' OR tags IS NULL)");
+    }
+    if (filters['dominantColor'] != null) {
+      where.add('dominant_color = ?');
+      args.add(filters['dominantColor']);
+    }
+    if (filters['isDarkTheme'] != null) {
+      where.add('is_dark_theme = ?');
+      args.add(filters['isDarkTheme'] ? 1 : 0);
+    }
+    if (filters['smartCategory'] != null && filters['smartCategory'] != 'All') {
+      where.add('smart_category = ?');
+      args.add(filters['smartCategory']);
+    }
+    if (filters['deviceType'] != null && filters['deviceType'] != 'All') {
+      where.add('device_type = ?');
+      args.add(filters['deviceType']);
+    }
+    if (filters['sourceApp'] != null && filters['sourceApp'] != 'All') {
+      where.add('source_app = ?');
+      args.add(filters['sourceApp']);
+    }
+
+    final whereClause = where.isEmpty ? '' : 'WHERE ${where.join(' AND ')}';
+    final result = await db.rawQuery(
+      'SELECT COUNT(*) as count FROM screenshots $whereClause',
+      args,
+    );
+    return Sqflite.firstIntValue(result) ?? 0;
+  }
+
+  /// Update expires_at for a screenshot.
+  Future<void> updateExpiry(String assetId, int? expiresAt) async {
+    final db = await database;
+    await db.rawUpdate(
+      'UPDATE screenshots SET expires_at = ? WHERE asset_id = ?',
+      [expiresAt, assetId],
+    );
+  }
+
+  /// Get all expired screenshots (expires_at != null and < now).
+  Future<List<ScreenshotItem>> getExpiredScreenshots() async {
+    final db = await database;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final maps = await db.query(
+      'screenshots',
+      where: 'expires_at IS NOT NULL AND expires_at < ?',
+      whereArgs: [now],
+      orderBy: 'expires_at ASC',
+    );
+    return maps.map(ScreenshotItem.fromMap).toList();
+  }
+
+  /// Get count of expired screenshots.
+  Future<int> getExpiredCount() async {
+    final db = await database;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final result = await db.rawQuery(
+      'SELECT COUNT(*) as count FROM screenshots WHERE expires_at IS NOT NULL AND expires_at < ?',
+      [now],
+    );
+    return Sqflite.firstIntValue(result) ?? 0;
+  }
+
+  /// Delete expired screenshots (both files and DB rows).
+  /// Returns the number of deleted rows.
+  Future<int> deleteExpiredScreenshots() async {
+    final db = await database;
+
+    // First get the expired items to delete their files
+    final expired = await getExpiredScreenshots();
+    if (expired.isEmpty) return 0;
+
+    final assetIds = expired.map((e) => e.assetId).toList();
+
+    // Delete from database
+    await _deleteScreenshotsInChunks(db, assetIds);
+
+    return assetIds.length;
+  }
+
+  /// Search screenshots with quick filters and visual filters combined with FTS.
+  Future<List<ScreenshotItem>> searchScreenshotsWithFilters({
+    required String query,
+    bool hasLink = false,
+    bool hasNote = false,
+    bool hasQr = false,
+    bool thisWeek = false,
+    bool untagged = false,
+    String? dominantColor,
+    bool? isDarkTheme,
+    String? smartCategory,
+    String? deviceType,
+    String? sourceApp,
+    bool hasLinks = false,
+    bool recentOnly = false,
+  }) async {
+    final trimmed = query.trim();
+
+    final where = <String>[];
+    final args = <Object?>[];
+
+    if (hasLink) where.add('has_links = 1');
+    if (hasNote) {
+      where.add('note != ?');
+      args.add('');
+    }
+    if (hasQr) {
+      where.add('qr_payload != ?');
+      args.add('');
+    }
+    if (thisWeek) {
+      where.add('created_at >= ?');
+      args.add(DateTime.now().subtract(const Duration(days: 7)).millisecondsSinceEpoch);
+    }
+    if (untagged) {
+      where.add("(tags = '[]' OR tags = '' OR tags IS NULL)");
+    }
+    if (dominantColor != null) {
+      where.add('dominant_color = ?');
+      args.add(dominantColor);
+    }
+    if (isDarkTheme != null) {
+      where.add('is_dark_theme = ?');
+      args.add(isDarkTheme ? 1 : 0);
+    }
+    if (smartCategory != null) {
+      where.add('smart_category = ?');
+      args.add(smartCategory);
+    }
+    if (deviceType != null) {
+      where.add('device_type = ?');
+      args.add(deviceType);
+    }
+    if (sourceApp != null) {
+      where.add('source_app = ?');
+      args.add(sourceApp);
+    }
+    if (hasLinks) where.add('has_links = 1');
+    if (recentOnly) {
+      where.add('created_at >= ?');
+      args.add(DateTime.now().subtract(const Duration(days: 7)).millisecondsSinceEpoch);
+    }
+
+    if (trimmed.isEmpty) {
+      final whereClause = where.isEmpty ? '' : 'WHERE ${where.join(' AND ')}';
+      final maps = await database.then((db) => db.rawQuery('''
+        SELECT * FROM screenshots
+        $whereClause
+        ORDER BY created_at DESC
+      ''', args));
+      return maps.map(ScreenshotItem.fromMap).toList();
+    }
+
+    // FTS search with additional filters
+    final ftsQuery = buildFtsMatchQuery(trimmed);
+    if (ftsQuery.isEmpty) return [];
+
+    final db = await database;
+    final kind = await _ftsKind(db);
+
+    if (kind == FtsKind.fts5) {
+      final whereClause = where.isEmpty ? '' : ' AND ${where.join(' AND ')}';
+      final maps = await db.rawQuery('''
+        SELECT s.*,
+          bm25(screenshots_fts, $_fts5Weights) AS search_rank,
+          snippet(
+            screenshots_fts, -1, char(1), char(2), ' … ', 20
+          ) AS search_snippet
+        FROM screenshots s
+        JOIN screenshots_fts f ON f.rowid = s.rowid
+        WHERE screenshots_fts MATCH ?$whereClause
+        ORDER BY search_rank ASC, s.created_at DESC
+      ''', [ftsQuery, ...args]);
+
+      final tokens = SearchText.tokenize(trimmed);
+      return maps.map((map) {
+        final item = ScreenshotItem.fromMap(map);
+        final sqlSnippet = SearchText.compact(item.searchSnippet);
+        final snippet = sqlSnippet.isNotEmpty
+            ? sqlSnippet
+            : SearchRanker.snippetFor(item, tokens);
+        return item.copyWith(
+          searchSnippet: snippet,
+          searchRank: -item.searchRank,
+        );
+      }).toList();
+    }
+
+    // FTS4 fallback
+    final whereClause = where.isEmpty ? '' : ' AND ${where.join(' AND ')}';
+    final maps = await db.rawQuery('''
+      SELECT s.* FROM screenshots s
+      JOIN screenshots_fts f ON s.asset_id = f.asset_id
+      WHERE screenshots_fts MATCH ?$whereClause
+    ''', [ftsQuery, ...args]);
+    final items = maps.map(ScreenshotItem.fromMap).toList();
+    return SearchRanker.rank(items, trimmed);
   }
 }

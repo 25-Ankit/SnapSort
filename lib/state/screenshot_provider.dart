@@ -35,7 +35,7 @@ class ScreenshotProvider extends ChangeNotifier {
         _watchedFoldersService =
             watchedFoldersService ?? WatchedFoldersService(),
         _settings = settings {
-    _indexing = IndexingService(_storage);
+    _indexing = IndexingService(_storage, settings: settings);
     // Windows folder watcher events (debounced by the adapter) trigger a
     // re-index so newly saved screenshots appear without a manual refresh.
     // Respect the user's background OCR preference.
@@ -76,6 +76,7 @@ class ScreenshotProvider extends ChangeNotifier {
   Map<String, int> _smartCategoryCounts = {};
   Map<String, int> _deviceTypeCounts = {};
   Map<String, ScreenshotItem> _categoryCovers = const {};
+  int _expiredCount = 0;
 
   List<ScreenshotItem> get items => _items;
   SmartFilter get smartFilter => _smartFilter;
@@ -86,6 +87,9 @@ class ScreenshotProvider extends ChangeNotifier {
   bool get isInitialized => _isInitialized;
   bool get hasPermission => _hasPermission;
   String? get errorMessage => _errorMessage;
+
+  /// Count of expired screenshots (expires_at < now). Updated during load/refresh.
+  int get expiredCount => _expiredCount;
 
   /// "Did you mean?" correction for a zero-result query, if any.
   String? get searchSuggestion => _searchSuggestion;
@@ -174,6 +178,9 @@ class ScreenshotProvider extends ChangeNotifier {
       await _loadSidebarCounts();
       _isInitialized = true;
       _errorMessage = null;
+      // Load expired count asynchronously to avoid blocking initialization
+      // and to prevent fake async timer issues in tests.
+      unawaited(_loadExpiredCountAsync());
     } catch (e) {
       _errorMessage = 'Initialization failed: ${_describe(e)}';
     }
@@ -216,12 +223,23 @@ class ScreenshotProvider extends ChangeNotifier {
     _categoryCovers = await _db.getLatestScreenshotPerCategory();
   }
 
+  /// Load expired count asynchronously (non-blocking).
+  Future<void> _loadExpiredCountAsync() async {
+    try {
+      _expiredCount = await _db.getExpiredCount();
+      if (!_disposed) notifyListeners();
+    } catch (_) {
+      // Ignore
+    }
+  }
+
   /// Run indexing pipeline
   Future<void> runIndexing() async {
     try {
       await _indexing.runIndexing();
       await _loadItems();
       await _loadSidebarCounts();
+      await _loadExpiredCountAsync();
       _errorMessage = null;
     } catch (e) {
       _errorMessage = 'Indexing failed: ${_describe(e)}';
@@ -470,6 +488,145 @@ class ScreenshotProvider extends ChangeNotifier {
     if (storage is WindowsFolderAdapter) {
       await storage.setExtraFolders(_watchedFolders);
     }
+  }
+
+  // ===== Saved Searches =====
+
+  /// Save the current query/filters as a named search.
+  Future<int> saveSearch({
+    required String name,
+    required String sortOrder,
+    required int gridColumns,
+  }) async {
+    // Build filters map from current smart filter
+    final filters = <String, dynamic>{};
+    if (_smartFilter.hasLinks) filters['hasLink'] = true;
+    if (_smartFilter.recentOnly) filters['thisWeek'] = true;
+    if (_smartFilter.smartCategory != SmartCategory.all) {
+      filters['smartCategory'] = _smartFilter.smartCategory.dbValue;
+    }
+    if (_smartFilter.deviceType != DeviceType.all) {
+      filters['deviceType'] = _smartFilter.deviceType.dbValue;
+    }
+    if (!_smartFilter.sourceApp.isAll) {
+      filters['sourceApp'] = _smartFilter.sourceApp.value;
+    }
+    // Note: hasNote, hasQr, untagged, dominantColor, isDarkTheme are not in SmartFilter yet
+    // They will be added via the quick filter chips UI
+
+    return await _db.insertSavedSearch(
+      name: name,
+      query: _smartFilter.query,
+      filters: filters,
+      sortOrder: sortOrder,
+      gridColumns: gridColumns,
+    );
+  }
+
+  /// Get all saved searches with live match counts.
+  Future<List<SavedSearch>> getSavedSearches() async {
+    return await _db.getSavedSearches();
+  }
+
+  /// Rename a saved search.
+  Future<void> renameSavedSearch(int id, String newName) async {
+    await _db.renameSavedSearch(id, newName);
+  }
+
+  /// Delete a saved search.
+  Future<void> deleteSavedSearch(int id) async {
+    await _db.deleteSavedSearch(id);
+  }
+
+  // ===== Expiry / Temporary Screenshots =====
+
+  /// Update expiry for a screenshot (24h, 7d, 30d, or null to clear).
+  Future<void> updateExpiry(String assetId, int? expiresAt) async {
+    await _db.updateExpiry(assetId, expiresAt);
+    // Update local item
+    final index = _items.indexWhere((item) => item.assetId == assetId);
+    if (index != -1) {
+      _items[index] = _items[index].copyWith(expiresAt: expiresAt);
+    }
+    // Refresh expired count
+    _expiredCount = await _db.getExpiredCount();
+    if (!_disposed) notifyListeners();
+  }
+
+  /// Get all expired screenshots.
+  Future<List<ScreenshotItem>> getExpiredScreenshots() async {
+    return await _db.getExpiredScreenshots();
+  }
+
+  /// Delete all expired screenshots (files + DB rows).
+  Future<int> deleteExpiredScreenshots() async {
+    final deleted = await _db.deleteExpiredScreenshots();
+    if (deleted > 0) {
+      await _loadItems();
+      await _loadSidebarCounts();
+      await _loadExpiredCountAsync();
+    }
+    return deleted;
+  }
+
+  // ===== Quick Filters + Visual Filters Search =====
+
+  /// Search with quick filters (hasLink, hasNote, hasQr, thisWeek, untagged)
+  /// and visual filters (dominantColor, isDarkTheme) combined with FTS.
+  Future<void> searchWithFilters({
+    String? query,
+    bool? hasLink,
+    bool? hasNote,
+    bool? hasQr,
+    bool? thisWeek,
+    bool? untagged,
+    String? dominantColor,
+    bool? isDarkTheme,
+    String? smartCategory,
+    String? deviceType,
+    String? sourceApp,
+    bool? hasLinks,
+    bool? recentOnly,
+  }) async {
+    _smartFilter = _smartFilter.copyWith(
+      query: query ?? _smartFilter.query,
+      hasLinks: hasLinks ?? _smartFilter.hasLinks,
+      recentOnly: recentOnly ?? _smartFilter.recentOnly,
+      smartCategory: smartCategory != null
+          ? SmartCategory.fromDbValue(smartCategory)
+          : _smartFilter.smartCategory,
+      deviceType: deviceType != null
+          ? DeviceType.fromDbValue(deviceType)
+          : _smartFilter.deviceType,
+      sourceApp: sourceApp != null && sourceApp != 'All'
+          ? SourceAppFilter.app(sourceApp, 0)
+          : sourceApp == 'All'
+              ? SourceAppFilter.all
+              : _smartFilter.sourceApp,
+    );
+
+    try {
+      _items = await _db.searchScreenshotsWithFilters(
+        query: _smartFilter.query,
+        hasLink: hasLink ?? false,
+        hasNote: hasNote ?? false,
+        hasQr: hasQr ?? false,
+        thisWeek: thisWeek ?? false,
+        untagged: untagged ?? false,
+        dominantColor: dominantColor,
+        isDarkTheme: isDarkTheme,
+        smartCategory: smartCategory,
+        deviceType: deviceType,
+        sourceApp: sourceApp,
+        hasLinks: _smartFilter.hasLinks,
+        recentOnly: _smartFilter.recentOnly,
+      );
+      _errorMessage = null;
+    } catch (e) {
+      _errorMessage = 'Search failed: ${_describe(e)}';
+    }
+    await _refreshSearchSuggestion();
+    if (!_disposed) notifyListeners();
   }
 
   @override

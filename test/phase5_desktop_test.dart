@@ -17,11 +17,13 @@ import 'package:snap_index/services/desktop/clipboard_service.dart';
 import 'package:snap_index/services/desktop/watched_folders_service.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
+import 'package:snap_index/state/settings_provider.dart';
 import 'package:snap_index/ui/screens/home_screen.dart';
 import 'package:snap_index/ui/screens/viewer_screen.dart';
 import 'package:snap_index/ui/widgets/screenshot_tile.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:sqlite3/open.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void _ffiInit() {
   if (Platform.isLinux) {
@@ -218,6 +220,7 @@ Future<void> _sendCtrl(
 
 void main() {
   setUpAll(() {
+    SharedPreferences.setMockInitialValues({});
     sqfliteFfiInit();
     databaseFactory = createDatabaseFactoryFfi(ffiInit: _ffiInit);
   });
@@ -363,8 +366,12 @@ void main() {
       late ScreenshotProvider provider;
       await _realAsync(tester, () async {
         await service.upsertScreenshots(seeded);
+        final settings = SettingsProvider();
+        await settings.load();
+        await settings.setAutoIndexNewScreenshots(false);
         provider = ScreenshotProvider(
           storage: storage ?? _FakeStorage(screenshots: _storageFor(seeded)),
+          settings: settings,
         );
         provider.useDatabaseForTesting(service);
         await provider.initialize();

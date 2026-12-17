@@ -43,7 +43,7 @@ enum ColorBucket {
       final dg = g - sg;
       final db = b - sb;
       final dist = dr * dr + dg * dg + db * db;
-      if (dist < bestDist.toInt()) {
+      if (dist < bestDist) {
         bestDist = dist.toDouble();
         best = bucket;
       }

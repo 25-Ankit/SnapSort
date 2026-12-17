@@ -300,6 +300,53 @@ class _ViewerScreenState extends State<ViewerScreen>
     }
   }
 
+  Future<void> _showExpiryOptions() async {
+    final provider = context.read<ScreenshotProvider>();
+    final currentExpiry = _currentItem.expiresAt;
+
+    final option = await showModalBottomSheet<int?>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.timer_off),
+              title: const Text('Clear expiry'),
+              subtitle: currentExpiry != null ? const Text('Remove temporary flag') : null,
+              onTap: () => Navigator.pop(context, null),
+            ),
+            const Divider(height: 1),
+            ListTile(
+              leading: const Icon(Icons.access_time),
+              title: const Text('24 hours'),
+              onTap: () => Navigator.pop(context, 24 * 60 * 60 * 1000),
+            ),
+            ListTile(
+              leading: const Icon(Icons.event),
+              title: const Text('7 days'),
+              onTap: () => Navigator.pop(context, 7 * 24 * 60 * 60 * 1000),
+            ),
+            ListTile(
+              leading: const Icon(Icons.date_range),
+              title: const Text('30 days'),
+              onTap: () => Navigator.pop(context, 30 * 24 * 60 * 60 * 1000),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (option == null && currentExpiry == null) return; // No change
+
+    if (!mounted) return;
+    final expiresAt = option != null ? DateTime.now().millisecondsSinceEpoch + option : null;
+    await provider.updateExpiry(_currentItem.assetId, expiresAt);
+    _showMessage(expiresAt != null
+        ? 'Marked temporary: expires in ${option! ~/ (60 * 60 * 1000)}h'
+        : 'Temporary flag cleared');
+  }
+
   Future<void> _copyQrPayload(String payload) async {
     await Clipboard.setData(ClipboardData(text: payload));
     _showMessage('QR data copied to clipboard');
@@ -446,46 +493,54 @@ class _ViewerScreenState extends State<ViewerScreen>
                       color: Colors.black.withOpacity(0.7),
                       borderRadius: BorderRadius.circular(28),
                     ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _ActionButton(
-                          icon: Icons.image,
-                          label: 'Copy Image',
-                          onPressed: _copyImage,
-                        ),
-                        _ActionButton(
-                          icon: Icons.content_copy,
-                          label: 'Copy Text',
-                          onPressed: _copyText,
-                        ),
-                        if (item.detectedUrls.isNotEmpty)
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
                           _ActionButton(
-                            icon: Icons.open_in_new,
-                            label: 'Open Link',
-                            onPressed: _openLink,
+                            icon: Icons.image,
+                            label: 'Copy Image',
+                            onPressed: _copyImage,
                           ),
-                        // One-tap entity action chips
-                        ..._buildEntityActionChips(item),
-                        // QR payload action chip
-                        if (item.qrPayload.isNotEmpty)
                           _ActionButton(
-                            icon: Icons.qr_code_2,
-                            label: 'Copy QR Data',
-                            onPressed: () => _copyQrPayload(item.qrPayload),
+                            icon: Icons.content_copy,
+                            label: 'Copy Text',
+                            onPressed: _copyText,
                           ),
-                        _ActionButton(
-                          icon: Icons.share,
-                          label: 'Share',
-                          onPressed: _shareScreenshot,
-                        ),
-                        _ActionButton(
-                          icon: Icons.delete,
-                          label: 'Delete',
-                          onPressed: _deleteScreenshot,
-                          isDestructive: true,
-                        ),
-                      ],
+                          if (item.detectedUrls.isNotEmpty)
+                            _ActionButton(
+                              icon: Icons.open_in_new,
+                              label: 'Open Link',
+                              onPressed: _openLink,
+                            ),
+                          // One-tap entity action chips
+                          ..._buildEntityActionChips(item),
+                          // QR payload action chip
+                          if (item.qrPayload.isNotEmpty)
+                            _ActionButton(
+                              icon: Icons.qr_code_2,
+                              label: 'Copy QR Data',
+                              onPressed: () => _copyQrPayload(item.qrPayload),
+                            ),
+                          _ActionButton(
+                            icon: Icons.share,
+                            label: 'Share',
+                            onPressed: _shareScreenshot,
+                          ),
+                          _ActionButton(
+                            icon: Icons.schedule,
+                            label: 'Mark Temporary',
+                            onPressed: _showExpiryOptions,
+                          ),
+                          _ActionButton(
+                            icon: Icons.delete,
+                            label: 'Delete',
+                            onPressed: _deleteScreenshot,
+                            isDestructive: true,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),

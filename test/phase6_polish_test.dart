@@ -498,7 +498,11 @@ void main() {
 
       final voice = _MockVoiceService();
       await tester.pumpWidget(_homeApp(provider, settings, voice));
-      await tester.pumpAndSettle();
+      await tester.pumpAndSettle(const Duration(seconds: 2));
+      // Flush any pending microtasks from HomeScreen initState
+      await tester.runAsync(() async {
+        await Future<void>.delayed(Duration.zero);
+      });
 
       expect(find.byKey(const Key('home-voice-button')), findsOneWidget);
       await tester.tap(find.byKey(const Key('home-voice-button')));
@@ -572,7 +576,11 @@ void main() {
       final voice = _MockVoiceService(supported: false);
 
       await tester.pumpWidget(_homeApp(provider, settings, voice));
-      await tester.pumpAndSettle();
+      await tester.pumpAndSettle(const Duration(seconds: 2));
+      // Flush any pending microtasks from HomeScreen initState
+      await tester.runAsync(() async {
+        await Future<void>.delayed(Duration.zero);
+      });
       expect(find.byKey(const Key('home-voice-button')), findsNothing);
 
       await tester.pumpWidget(_noteEditorApp(provider, voice));
@@ -661,7 +669,11 @@ void main() {
     await tester.pumpWidget(
       _homeApp(provider, settings, _MockVoiceService(supported: false)),
     );
-    await tester.pumpAndSettle();
+    await tester.pumpAndSettle(const Duration(seconds: 2));
+    // Flush any pending microtasks from HomeScreen initState
+    await tester.runAsync(() async {
+      await Future<void>.delayed(Duration.zero);
+    });
 
     expect(_gridColumns(tester), 4);
   });

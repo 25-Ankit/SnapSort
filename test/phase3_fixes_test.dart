@@ -135,6 +135,14 @@ Future<void> _toggleFilterChip(WidgetTester tester, Finder finder) async {
   await tester.pumpAndSettle();
 }
 
+/// Tall surface so lazily-built list sections are laid out during tests.
+void _useLargeSurface(WidgetTester tester) {
+  tester.view.physicalSize = const ui.Size(1200, 2600);
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+}
+
 void main() {
   setUpAll(() {
     sqfliteFfiInit();
@@ -290,6 +298,7 @@ void main() {
       permission: StoragePermissionStatus.granted,
       screenshots: _storageFor(items),
     );
+    // Disable auto-indexing to avoid competing FakeAsync timers
     final provider = await prepareProvider(
       tester,
       storage: storage,
@@ -297,6 +306,7 @@ void main() {
     );
 
     await tester.pumpWidget(_buildHome(provider));
+    _useLargeSurface(tester);
     await tester.pumpAndSettle();
 
     expect(find.byType(ScreenshotTile), findsNWidgets(4));

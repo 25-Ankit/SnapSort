@@ -24,6 +24,7 @@ class SettingsProvider extends ChangeNotifier {
   static const String _duplicatePromptKey = 'snapsort.duplicate_save_prompt';
   static const String _voiceLocaleKey = 'snapsort.voice_locale';
   static const String _includeDevBuildsKey = 'snapsort.include_dev_builds';
+  static const String _autoFlagOtpKey = 'snapsort.auto_flag_otp';
 
   SharedPreferences? _preferences;
   bool _loaded = false;
@@ -39,6 +40,7 @@ class SettingsProvider extends ChangeNotifier {
   bool _duplicateSavePrompt = true;
   String? _voiceLocaleId;
   bool _includeDevBuilds = false;
+  bool _autoFlagOtp = false;
 
   bool get isLoaded => _loaded;
   ThemeMode get themeMode => _themeMode;
@@ -55,6 +57,10 @@ class SettingsProvider extends ChangeNotifier {
 
   /// Null means "use the device / system speech locale".
   String? get voiceLocaleId => _voiceLocaleId;
+
+  /// When enabled, screenshots matching OTP/verification-code patterns during
+  /// OCR indexing are automatically flagged as temporary (expires in 24h).
+  bool get autoFlagOtp => _autoFlagOtp;
 
   /// Name advertised in /ping, QR payloads, and the Host Mode header.
   ///
@@ -92,6 +98,7 @@ class SettingsProvider extends ChangeNotifier {
     _customDeviceName = (prefs.getString(_deviceNameKey) ?? '').trim();
     _duplicateSavePrompt = prefs.getBool(_duplicatePromptKey) ?? true;
     _includeDevBuilds = prefs.getBool(_includeDevBuildsKey) ?? false;
+    _autoFlagOtp = prefs.getBool(_autoFlagOtpKey) ?? false;
     final locale = prefs.getString(_voiceLocaleKey);
     _voiceLocaleId = (locale == null || locale.trim().isEmpty) ? null : locale;
 
@@ -193,6 +200,14 @@ class SettingsProvider extends ChangeNotifier {
     notifyListeners();
     final prefs = await _prefs();
     await prefs.setBool(_includeDevBuildsKey, enabled);
+  }
+
+  Future<void> setAutoFlagOtp(bool enabled) async {
+    if (_autoFlagOtp == enabled) return;
+    _autoFlagOtp = enabled;
+    notifyListeners();
+    final prefs = await _prefs();
+    await prefs.setBool(_autoFlagOtpKey, enabled);
   }
 
   static ThemeMode _decodeThemeMode(String? value) {

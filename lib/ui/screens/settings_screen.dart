@@ -16,6 +16,7 @@ import 'package:snap_index/services/storage/windows_folder_adapter.dart';
 import 'package:snap_index/services/voice/voice_input_service.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
 import 'package:snap_index/state/settings_provider.dart';
+import 'package:snap_index/ui/screens/duplicates_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key, this.voiceInputService});
@@ -478,6 +479,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
             },
           ),
         ),
+        Consumer<SettingsProvider>(
+          builder: (context, settings, _) => SwitchListTile(
+            key: const Key('auto-flag-otp-switch'),
+            title: const Text('Auto-flag OTP & verification screenshots'),
+            subtitle: const Text(
+              'Automatically mark screenshots with 4–6 digit OTP/verification codes as temporary (expires in 24h).',
+            ),
+            value: settings.autoFlagOtp,
+            onChanged: (value) {
+              unawaited(settings.setAutoFlagOtp(value));
+            },
+          ),
+        ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
           child: SizedBox(
@@ -610,6 +624,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
             trailing: const Icon(Icons.chevron_right),
             onTap: _openWatchedFolders,
           ),
+        ListTile(
+          key: const Key('review-duplicates'),
+          leading: const Icon(Icons.content_copy_outlined),
+          title: const Text('Review Duplicates'),
+          subtitle: const Text('Find and remove near-duplicate screenshots.'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () {
+            Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const DuplicatesScreen()),
+            );
+          },
+        ),
         ListTile(
           key: const Key('clear-thumbnail-cache'),
           leading: const Icon(Icons.cleaning_services_outlined),

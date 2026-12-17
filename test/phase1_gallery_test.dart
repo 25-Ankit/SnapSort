@@ -10,15 +10,23 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:sqlite3/open.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:snap_index/core/constants.dart';
 import 'package:snap_index/data/database_service.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
+import 'package:snap_index/state/settings_provider.dart';
 import 'package:snap_index/ui/screens/categories_screen.dart';
 import 'package:snap_index/ui/screens/home_screen.dart';
 import 'package:snap_index/ui/widgets/category_card.dart';
 import 'package:snap_index/ui/widgets/date_header.dart';
+
+class _ProviderAndSettings {
+  _ProviderAndSettings(this.provider, this.settings);
+  final ScreenshotProvider provider;
+  final SettingsProvider settings;
+}
 
 void _ffiInit() {
   if (Platform.isLinux) {
@@ -104,14 +112,17 @@ ScreenshotItem _item({
   );
 }
 
-Widget _wrap(Widget child, ScreenshotProvider provider) {
+Widget _wrap(Widget child, ScreenshotProvider provider, SettingsProvider settings) {
   return MediaQuery(
     data: const MediaQueryData(
       size: ui.Size(360, 800),
       platformBrightness: Brightness.light,
     ),
-    child: ChangeNotifierProvider.value(
-      value: provider,
+    child: MultiProvider(
+      providers: [
+        ChangeNotifierProvider.value(value: provider),
+        ChangeNotifierProvider.value(value: settings),
+      ],
       child: MaterialApp(home: child),
     ),
   );
@@ -132,6 +143,7 @@ void main() {
   setUpAll(() {
     sqfliteFfiInit();
     databaseFactory = createDatabaseFactoryFfi(ffiInit: _ffiInit);
+    SharedPreferences.setMockInitialValues({});
   });
 
   final service = DatabaseService.instance;
@@ -152,20 +164,25 @@ void main() {
     await db.close();
   });
 
-  Future<ScreenshotProvider> prepareProvider(
+Future<_ProviderAndSettings> prepareProvider(
     WidgetTester tester,
     List<ScreenshotItem> items,
   ) async {
+    late SettingsProvider settings;
     late ScreenshotProvider provider;
     await _realAsync(tester, () async {
       await service.upsertScreenshots(items);
+      settings = SettingsProvider();
+      await settings.load();
+      await settings.setAutoIndexNewScreenshots(false);
       provider = ScreenshotProvider(
         storage: _FakeStorage(_storageFor(items)),
+        settings: settings,
       );
       provider.useDatabaseForTesting(service);
       await provider.initialize();
     });
-    return provider;
+    return _ProviderAndSettings(provider, settings);
   }
 
   testWidgets('home groups tiles under Today and Yesterday headers',
@@ -178,14 +195,18 @@ void main() {
         createdAt: now.subtract(const Duration(days: 1)),
       ),
     ];
-    final provider = await prepareProvider(tester, items);
+    final result = await prepareProvider(tester, items);
 
-    await tester.pumpWidget(_wrap(const HomeScreen(), provider));
-    await tester.pumpAndSettle();
+    await tester.pumpWidget(_wrap(const HomeScreen(), result.provider, result.settings));
+    await tester.pumpAndSettle(const Duration(seconds: 2));
+    await tester.pump(const Duration(milliseconds: 100));
 
     expect(find.byType(DateHeader), findsNWidgets(2));
     expect(find.text('Today'), findsOneWidget);
     expect(find.text('Yesterday'), findsOneWidget);
+    
+    // Clean up
+    result.provider.dispose();
   });
 
   testWidgets('categories screen is a 3-column grid with counts and covers',
@@ -208,11 +229,12 @@ void main() {
         smartCategory: 'General',
       ),
     ];
-    final provider = await prepareProvider(tester, items);
+    final result = await prepareProvider(tester, items);
 
-    await tester.pumpWidget(_wrap(const CategoriesScreen(), provider));
+    await tester.pumpWidget(_wrap(const CategoriesScreen(), result.provider, result.settings));
     await _realAsync(tester, () async {});
-    await tester.pumpAndSettle();
+    await tester.pumpAndSettle(const Duration(seconds: 2));
+    await tester.pump(const Duration(milliseconds: 100));
 
     final grid = tester.widget<GridView>(
       find.byKey(const Key('categories-grid')),
@@ -225,5 +247,8 @@ void main() {
     expect(find.text('All · 3'), findsOneWidget);
     expect(find.text('Receipts · 2'), findsOneWidget);
     expect(find.text('General · 1'), findsOneWidget);
+    
+    // Clean up
+    result.provider.dispose();
   });
 }
