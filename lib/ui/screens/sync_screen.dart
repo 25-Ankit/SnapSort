@@ -59,10 +59,21 @@ class _SyncScreenState extends State<SyncScreen>
   String _remoteQuery = '';
   String? _remoteCategory;
   String? _remoteApp;
-  // Current remote tab: 'screenshots' or 'gallery'
+  // Current remote tab: 'screenshots', 'photos', or 'videos'.
   String _remoteTab = 'screenshots';
   int _remoteMediaPage = 1;
   bool _hasMoreMedia = true;
+
+  /// Media items filtered by the current remote tab.
+  List<RemoteMediaDto> get _remoteMediaFiltered {
+    if (_remoteTab == 'photos') {
+      return _remoteMediaItems.where((item) => !item.isVideo).toList();
+    }
+    if (_remoteTab == 'videos') {
+      return _remoteMediaItems.where((item) => item.isVideo).toList();
+    }
+    return _remoteMediaItems;
+  }
 
   @override
   void initState() {
@@ -895,20 +906,26 @@ class _SyncScreenState extends State<SyncScreen>
                     Expanded(
                       child: Text(
                         '${sync.remoteDevice ?? 'Remote Device'} · '
-                        '${isScreenshotsTab ? sync.remoteCount : _remoteMediaItems.length} items',
+                        '${isScreenshotsTab ? sync.remoteCount : _remoteMediaFiltered.length} items',
                         style: Theme.of(context).textTheme.labelLarge,
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),
                     const SizedBox(width: 8),
+                    // Tab switcher: Screenshots | Photos | Videos
                     ToggleButtons(
                       isSelected: [
                         _remoteTab == 'screenshots',
-                        _remoteTab == 'gallery',
+                        _remoteTab == 'photos',
+                        _remoteTab == 'videos',
                       ],
                       onPressed: (index) {
                         setState(() {
-                          _remoteTab = index == 0 ? 'screenshots' : 'gallery';
+                          _remoteTab = index == 0
+                              ? 'screenshots'
+                              : index == 1
+                                  ? 'photos'
+                                  : 'videos';
                           _remoteMediaPage = 1;
                           _hasMoreMedia = true;
                           _remoteQuery = '';
@@ -926,8 +943,12 @@ class _SyncScreenState extends State<SyncScreen>
                           child: Text('Screenshots'),
                         ),
                         Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 16),
-                          child: Text('Photos & Videos'),
+                          padding: EdgeInsets.symmetric(horizontal: 12),
+                          child: Text('Photos'),
+                        ),
+                        Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 12),
+                          child: Text('Videos'),
                         ),
                       ],
                     ),
@@ -1087,7 +1108,9 @@ class _SyncScreenState extends State<SyncScreen>
 
   Widget _buildRemoteGrid(SyncProvider sync) {
     final isScreenshotsTab = _remoteTab == 'screenshots';
-    final items = isScreenshotsTab ? _remoteItems : _remoteMediaItems;
+    final items = isScreenshotsTab
+        ? _remoteItems
+        : _remoteMediaFiltered;
     final isEmpty = items.isEmpty;
 
     if (_loadingRemote && isEmpty) {

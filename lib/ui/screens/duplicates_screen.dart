@@ -21,6 +21,9 @@ class DuplicatesScreen extends StatefulWidget {
 class _DuplicatesScreenState extends State<DuplicatesScreen> {
   List<_DuplicateCluster> _clusters = [];
   bool _loading = true;
+  bool _computingDhash = false;
+  int _dhashProcessed = 0;
+  int _dhashTotal = 0;
   String? _error;
 
   @override
@@ -32,54 +35,108 @@ class _DuplicatesScreenState extends State<DuplicatesScreen> {
   Future<void> _loadDuplicates() async {
     setState(() {
       _loading = true;
+      _computingDhash = false;
       _error = null;
     });
 
     try {
-      // Use DatabaseService directly to get all screenshots
       final db = DatabaseService.instance;
       final allItems = await db.getAllScreenshots();
 
-      // Build assetId -> dhash map
-      final assetIdToDhash = <String, String>{};
-      for (final item in allItems) {
-        if (item.dhash != null && item.dhash!.isNotEmpty) {
-          assetIdToDhash[item.assetId] = item.dhash!;
-        }
-      }
+      // Compute and persist missing dhash values so duplicates are detected
+      // immediately, even for screenshots indexed before Stage 2 ran.
+      final missingDhash = allItems.where((item) {
+        final d = item.dhash;
+        return d == null || d.isEmpty;
+      }).toList();
 
-      // Find clusters using hamming distance <= 6
-      final clusters = findDuplicateClusters(assetIdToDhash, maxDistance: 6);
-
-      // Convert to UI model with full items
-      final uiClusters = <_DuplicateCluster>[];
-      for (final cluster in clusters) {
-        final items = <ScreenshotItem>[];
-        for (final assetId in cluster) {
-          final item = allItems.firstWhere((i) => i.assetId == assetId);
-          items.add(item);
-        }
-        // Sort by resolution (descending) so best quality is first
-        items.sort((a, b) {
-          final areaA = a.width * a.height;
-          final areaB = b.width * b.height;
-          return areaB.compareTo(areaA);
+      if (missingDhash.isNotEmpty && mounted) {
+        setState(() {
+          _computingDhash = true;
+          _dhashProcessed = 0;
+          _dhashTotal = missingDhash.length;
         });
-        uiClusters.add(_DuplicateCluster(items: items));
+        final provider = context.read<ScreenshotProvider>();
+        final updates = <ScreenshotItem>[];
+        for (int i = 0; i < missingDhash.length; i++) {
+          if (!mounted) break;
+          final item = missingDhash[i];
+          String dhash = '';
+          try {
+            final bytes = await provider.storage.loadFileBytes(item.assetId);
+            if (bytes != null && bytes.isNotEmpty) {
+              final analysis = await ImageAnalyzer.analyzeBytes(bytes);
+              dhash = analysis.dhash;
+            }
+          } catch (_) {
+            dhash = '';
+          }
+          if (dhash.isNotEmpty) {
+            updates.add(item.copyWith(dhash: dhash));
+          }
+          if (!mounted) break;
+          setState(() => _dhashProcessed = i + 1);
+        }
+        if (updates.isNotEmpty && mounted) {
+          await db.upsertScreenshots(updates);
+        }
+        if (!mounted) return;
+        // Refresh items so persisted dhash values are reflected.
+        final refreshed = await db.getAllScreenshots();
+        if (!mounted) return;
+        setState(() {
+          _computingDhash = false;
+        });
+        _buildAndSetClusters(refreshed);
+        return;
       }
 
-      if (!mounted) return;
-      setState(() {
-        _clusters = uiClusters;
-        _loading = false;
-      });
+      _buildAndSetClusters(allItems);
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _error = 'Failed to load duplicates: $e';
         _loading = false;
+        _computingDhash = false;
       });
     }
+  }
+
+  void _buildAndSetClusters(List<ScreenshotItem> allItems) {
+    // Build assetId -> dhash map
+    final assetIdToDhash = <String, String>{};
+    for (final item in allItems) {
+      if (item.dhash != null && item.dhash!.isNotEmpty) {
+        assetIdToDhash[item.assetId] = item.dhash!;
+      }
+    }
+
+    // Find clusters using hamming distance <= 6
+    final clusters = findDuplicateClusters(assetIdToDhash, maxDistance: 6);
+
+    // Convert to UI model with full items
+    final uiClusters = <_DuplicateCluster>[];
+    for (final cluster in clusters) {
+      final items = <ScreenshotItem>[];
+      for (final assetId in cluster) {
+        final item = allItems.firstWhere((i) => i.assetId == assetId);
+        items.add(item);
+      }
+      // Sort by resolution (descending) so best quality is first
+      items.sort((a, b) {
+        final areaA = a.width * a.height;
+        final areaB = b.width * b.height;
+        return areaB.compareTo(areaA);
+      });
+      uiClusters.add(_DuplicateCluster(items: items));
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _clusters = uiClusters;
+      _loading = false;
+      _computingDhash = false;
+    });
   }
 
   @override
@@ -100,7 +157,26 @@ class _DuplicatesScreenState extends State<DuplicatesScreen> {
             ),
         ],
       ),
-      body: _loading
+      body: _computingDhash
+          ? Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const SizedBox(
+                    width: 40,
+                    height: 40,
+                    child: CircularProgressIndicator(strokeWidth: 3),
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    'Computing duplicate hashes '
+                        '($_dhashProcessed / $_dhashTotal)...',
+                    style: Theme.of(context).textTheme.bodyMedium,
+                  ),
+                ],
+              ),
+            )
+          : _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null
               ? Center(

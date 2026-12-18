@@ -34,8 +34,9 @@ class AppTheme {
 
   static const String defaultThemeColorKey = 'default_indigo';
 
-  /// Eight curated accents. Vivid presets use fidelity so they do not flatten
-  /// into pastel tones; Monochrome Slate intentionally removes all chroma.
+  /// Sixteen curated Material 3 accents. Vivid presets use fidelity so they do
+  /// not flatten into pastel tones; Monochrome Slate intentionally removes all
+  /// chroma. Bronze/Gold is a warm metallic accent.
   static const List<ThemeAccent> accents = [
     ThemeAccent(
       key: defaultThemeColorKey,
@@ -48,15 +49,26 @@ class AppTheme {
       seedColor: Color(0xFF0277BD),
     ),
     ThemeAccent(
+      key: 'cyan',
+      label: 'Cyan',
+      seedColor: Color(0xFF00ACC1),
+    ),
+    ThemeAccent(
+      key: 'teal',
+      label: 'Teal',
+      seedColor: Color(0xFF00897B),
+    ),
+    ThemeAccent(
       key: 'emerald',
       label: 'Emerald',
       seedColor: Color(0xFF00A86B),
       variant: DynamicSchemeVariant.fidelity,
     ),
     ThemeAccent(
-      key: 'teal',
-      label: 'Teal',
-      seedColor: Color(0xFF00897B),
+      key: 'lime',
+      label: 'Lime',
+      seedColor: Color(0xFFC0CA33),
+      variant: DynamicSchemeVariant.fidelity,
     ),
     ThemeAccent(
       key: 'amber',
@@ -65,21 +77,51 @@ class AppTheme {
       variant: DynamicSchemeVariant.fidelity,
     ),
     ThemeAccent(
+      key: 'orange',
+      label: 'Orange',
+      seedColor: Color(0xFFFF6D00),
+    ),
+    ThemeAccent(
+      key: 'coral',
+      label: 'Coral',
+      seedColor: Color(0xFFE53935),
+    ),
+    ThemeAccent(
+      key: 'crimson',
+      label: 'Crimson',
+      seedColor: Color(0xFFD81B60),
+    ),
+    ThemeAccent(
       key: 'rose',
       label: 'Rose',
       seedColor: Color(0xFFE91E63),
       variant: DynamicSchemeVariant.fidelity,
     ),
     ThemeAccent(
-      key: 'violet',
-      label: 'Violet',
+      key: 'magenta',
+      label: 'Magenta',
+      seedColor: Color(0xFFAD1457),
+    ),
+    ThemeAccent(
+      key: 'purple',
+      label: 'Purple',
       seedColor: Color(0xFF7C4DFF),
+    ),
+    ThemeAccent(
+      key: 'deep_violet',
+      label: 'Deep Violet',
+      seedColor: Color(0xFF651FFF),
     ),
     ThemeAccent(
       key: 'monochrome_slate',
       label: 'Monochrome Slate',
       seedColor: Color(0xFF455A64),
       variant: DynamicSchemeVariant.monochrome,
+    ),
+    ThemeAccent(
+      key: 'bronze_gold',
+      label: 'Bronze/Gold',
+      seedColor: Color(0xFFBF360C),
     ),
   ];
 

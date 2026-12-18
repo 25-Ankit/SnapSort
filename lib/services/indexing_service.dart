@@ -54,6 +54,44 @@ class _Enrichment {
   final String qrPayload;
 }
 
+/// Single `compute` entry point that enriches every image in [bytesList]
+/// (image analysis + QR decode) inside one isolate — no nested isolates.
+//
+// Top-level (not an instance method) so `compute()` can send it to the isolate
+// without capturing `this` (which holds non-sendable objects such as Futures).
+/// Only plain sendable data (`List<Uint8List>`) crosses the isolate boundary.
+Future<List<_Enrichment>> _enrichBatchInIsolate(
+    List<Uint8List> bytesList) async {
+  final results = <_Enrichment>[];
+  for (final bytes in bytesList) {
+    ImageAnalysis analysis;
+    try {
+      analysis = await ImageAnalyzer.analyzeBytes(bytes);
+    } catch (_) {
+      analysis = const ImageAnalysis(
+        dominantColor: ColorBucket.neutral,
+        isDarkTheme: false,
+        dhash: '',
+      );
+    }
+
+    String qrPayload = '';
+    try {
+      qrPayload = await QrPayloadDecoder.decodeBytes(bytes);
+    } catch (_) {
+      qrPayload = '';
+    }
+
+    results.add(_Enrichment(
+      dominantColor: analysis.dominantColor.name,
+      isDarkTheme: analysis.isDarkTheme,
+      dhash: analysis.dhash,
+      qrPayload: qrPayload,
+    ));
+  }
+  return results;
+}
+
 class IndexingService {
   IndexingService(
     this._storage, {
@@ -267,6 +305,8 @@ class IndexingService {
       if (bytesList.isEmpty) continue;
 
       // One compute for the whole batch: image analysis + QR decode together.
+      // `bytesList` is plain sendable data (List<Uint8List>); every Future is
+      // awaited before compute() is called, so no _Future crosses the isolate.
       final results = await compute(_enrichBatchInIsolate, bytesList);
 
       // Merge + upsert in a single transaction.
@@ -289,40 +329,6 @@ class IndexingService {
       await Future.delayed(const Duration(milliseconds: 40));
       await Future.delayed(Duration.zero);
     }
-  }
-
-  /// Single `compute` entry point that enriches every image in [bytesList]
-  /// (image analysis + QR decode) inside one isolate — no nested isolates.
-  Future<List<_Enrichment>> _enrichBatchInIsolate(
-      List<Uint8List> bytesList) async {
-    final results = <_Enrichment>[];
-    for (final bytes in bytesList) {
-      ImageAnalysis analysis;
-      try {
-        analysis = await ImageAnalyzer.analyzeBytes(bytes);
-      } catch (_) {
-        analysis = const ImageAnalysis(
-          dominantColor: ColorBucket.neutral,
-          isDarkTheme: false,
-          dhash: '',
-        );
-      }
-
-      String qrPayload = '';
-      try {
-        qrPayload = await QrPayloadDecoder.decodeBytes(bytes);
-      } catch (_) {
-        qrPayload = '';
-      }
-
-      results.add(_Enrichment(
-        dominantColor: analysis.dominantColor.name,
-        isDarkTheme: analysis.isDarkTheme,
-        dhash: analysis.dhash,
-        qrPayload: qrPayload,
-      ));
-    }
-    return results;
   }
 
   /// Analyzes an image for dominant color, dark theme, and dHash.

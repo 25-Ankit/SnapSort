@@ -2,6 +2,8 @@
 // search bar, filter chips, indexing banner, adaptive multi-column grid.
 
 import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -10,10 +12,10 @@ import 'package:snap_index/core/date_grouping.dart';
 import 'package:snap_index/data/database_service.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/data/models/smart_filter.dart';
-import 'package:snap_index/services/image_analysis/image_analyzer.dart';
 import 'package:snap_index/services/desktop/clipboard_service.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
 import 'package:snap_index/services/voice/voice_input_service.dart';
+import 'package:snap_index/services/notifications/progress_notification_service.dart';
 import 'package:snap_index/state/screenshot_provider.dart';
 import 'package:snap_index/state/settings_provider.dart';
 import 'package:snap_index/ui/screens/settings_screen.dart';
@@ -32,6 +34,7 @@ class HomeScreen extends StatefulWidget {
     this.clipboardService,
     this.voiceInputService,
     this.tabSwipeLock,
+    this.currentTabIndex = 0,
   });
 
   /// Injectable desktop image clipboard used by Ctrl+C and hover actions.
@@ -43,6 +46,10 @@ class HomeScreen extends StatefulWidget {
   /// Shared lock that disables the outer tab PageView while a two-finger
   /// pinch-to-resize gesture is active on the gallery.
   final ValueNotifier<bool>? tabSwipeLock;
+
+  /// Index of this page within the shell's tab PageView (0 = Screenshots).
+  /// Drawer drag-to-open is only enabled on Tab 0.
+  final int currentTabIndex;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -62,6 +69,11 @@ class _HomeScreenState extends State<HomeScreen>
   StoragePermissionStatus? _permissionState;
   bool _permissionLoading = true;
   bool _indexingKickedOff = false;
+  /// Once-per-launch guard so the first-launch permission prompt never loops
+  /// endlessly when the user denies.
+  bool _firstLaunchPermissionHandled = false;
+  /// Shown when Android 14+ limited access is granted; offers full access.
+  bool _showLimitedBanner = false;
 
   /// Grid density controlled by pinch gestures on the gallery.
   int _gridColumns = 2;
@@ -83,8 +95,6 @@ class _HomeScreenState extends State<HomeScreen>
   bool _filterHasQr = false;
   bool _filterThisWeek = false;
   bool _filterUntagged = false;
-  String? _filterDominantColor;
-  bool? _filterIsDarkTheme;
 
   // Saved searches
   List<SavedSearch> _savedSearches = [];
@@ -111,9 +121,7 @@ class _HomeScreenState extends State<HomeScreen>
       _filterHasNote ||
       _filterHasQr ||
       _filterThisWeek ||
-      _filterUntagged ||
-      _filterDominantColor != null ||
-      _filterIsDarkTheme != null;
+      _filterUntagged;
 
   /// Whether the "Pin Search" button should be shown.
   bool get _showPinSearchButton =>
@@ -134,6 +142,9 @@ class _HomeScreenState extends State<HomeScreen>
     _searchFocusNode.addListener(_onSearchFocusChanged);
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _initialize());
+    // First-launch permission flow (Android only): request permissions
+    // automatically on startup so users never have to hunt through Settings.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _requestFirstLaunchPermissions());
   }
 
   void _onSearchFocusChanged() {
@@ -235,6 +246,46 @@ class _HomeScreenState extends State<HomeScreen>
     if ((provider.hasPermission || _hasAccess) && !_indexingKickedOff) {
       _indexingKickedOff = true;
       provider.startInitialIndexing();
+    }
+  }
+
+  /// First-launch permission flow (Android only).
+  ///
+  /// Automatically requests storage + notification permissions on startup so
+  /// users never have to hunt through Settings. Guarded by
+  /// [_firstLaunchPermissionHandled] so it never loops endlessly when the
+  /// user denies. On grant (or limited access) indexing starts immediately
+  /// without requiring an app restart.
+  Future<void> _requestFirstLaunchPermissions() async {
+    if (!Platform.isAndroid) return;
+    if (_firstLaunchPermissionHandled) return;
+    _firstLaunchPermissionHandled = true;
+    if (!mounted) return;
+
+    // Android 13+: request POST_NOTIFICATIONS so indexing and transfer
+    // progress notifications work immediately.
+    unawaited(ProgressNotificationService.requestNotificationPermission());
+
+    final provider = context.read<ScreenshotProvider>();
+    final state = await provider.checkPermission();
+    if (!mounted) return;
+    setState(() => _permissionState = state);
+
+    if (state.hasAccess) {
+      // Granted or limited: start indexing / load media immediately.
+      _maybeStartIndexing();
+      if (state == StoragePermissionStatus.limited && !_showLimitedBanner) {
+        setState(() => _showLimitedBanner = true);
+      }
+      return;
+    }
+
+    // Not yet granted: request it directly.
+    final next = await provider.requestPermission();
+    if (!mounted) return;
+    setState(() => _permissionState = next);
+    if (next == StoragePermissionStatus.limited && !_showLimitedBanner) {
+      setState(() => _showLimitedBanner = true);
     }
   }
 
@@ -508,13 +559,16 @@ class _HomeScreenState extends State<HomeScreen>
   Widget build(BuildContext context) {
     super.build(context);
     final isCompact = MediaQuery.of(context).size.width < 800;
+    // Drawer drag-to-open is enabled only when the user has the "Swipe to
+    // open Smart Folders" setting on AND we are on Tab 0 (Screenshots), so
+    // Tabs 1 and 2 still swipe cleanly between tabs via the outer PageView.
+    final drawerDragEnabled =
+        _settings?.swipeDrawerEnabled == true && widget.currentTabIndex == 0;
     return Scaffold(
       key: _scaffoldKey,
-      // Drawer for compact screens (< 800px). Drag-to-open is disabled so it
-      // never intercepts left-to-right swipes meant for the tab PageView;
-      // Smart Folders open via the top-left menu button instead.
+      // Drawer for compact screens (< 800px).
       drawer: isCompact ? const SmartSidebar() : null,
-      drawerEnableOpenDragGesture: false,
+      drawerEnableOpenDragGesture: drawerDragEnabled,
       drawerEdgeDragWidth: isCompact ? 64 : null,
       body: Consumer<ScreenshotProvider>(
         builder: (context, provider, _) {
@@ -526,9 +580,11 @@ class _HomeScreenState extends State<HomeScreen>
               autofocus: true,
               child: GestureDetector(
                 behavior: HitTestBehavior.translucent,
-                // Drawer drag-to-open is disabled (drawerEnableOpenDragGesture:
-                // false above) so horizontal swipes always drive the tab
-                // PageView; Smart Folders open via the top-left menu button.
+                // Drawer drag-to-open respects
+                // drawerEnableOpenDragGesture (above): on Tab 0 with the
+                // "Swipe to open Smart Folders" setting on, a left-edge swipe
+                // opens Smart Folders; otherwise horizontal swipes drive the
+                // tab PageView. Smart Folders also open via the top-left menu.
                 onHorizontalDragEnd: null,
                 child: Column(
                   children: [
@@ -649,8 +705,6 @@ class _HomeScreenState extends State<HomeScreen>
     if (filters['hasQr'] == true) _filterHasQr = true;
     if (filters['thisWeek'] == true) _filterThisWeek = true;
     if (filters['untagged'] == true) _filterUntagged = true;
-    if (filters['dominantColor'] != null) _filterDominantColor = filters['dominantColor'];
-    if (filters['isDarkTheme'] != null) _filterIsDarkTheme = filters['isDarkTheme'];
 
     _applyQuickFilters(provider);
     setState(() {});
@@ -747,10 +801,10 @@ class _HomeScreenState extends State<HomeScreen>
       );
     }
 
-    // Use the real layout width rather than the logical MediaQuery size so
-    // embedded/test surfaces still pick the right responsive layout.
     return LayoutBuilder(
       builder: (context, constraints) {
+        // Use the real layout width rather than the logical MediaQuery size so
+        // embedded/test surfaces still pick the right responsive layout.
         _layoutIsWide = constraints.maxWidth >= 800;
         if (_layoutIsWide) {
           return _buildWideLayout(context, provider);
@@ -769,7 +823,7 @@ class _HomeScreenState extends State<HomeScreen>
         // Main content area
         Expanded(
           child: SafeArea(
-            bottom: true,
+            bottom: false,
             child: RefreshIndicator(
               onRefresh: _onRefresh,
               child: _wrapPinch(
@@ -819,6 +873,10 @@ class _HomeScreenState extends State<HomeScreen>
                       SliverToBoxAdapter(
                           child: _buildActiveFilterChips(provider)),
 
+                    // Android 14+ limited access banner.
+                    if (_showLimitedBanner)
+                      SliverToBoxAdapter(child: _buildLimitedBanner(provider)),
+
                     // Indexing progress banner
                     if (provider.showIndexingBanner)
                       SliverToBoxAdapter(child: _buildIndexingBanner(provider)),
@@ -852,7 +910,7 @@ class _HomeScreenState extends State<HomeScreen>
   Widget _buildCompactLayout(
       BuildContext context, ScreenshotProvider provider) {
     return SafeArea(
-      bottom: true,
+      bottom: false,
       child: RefreshIndicator(
         onRefresh: _onRefresh,
         child: _wrapPinch(
@@ -1029,224 +1087,129 @@ class _HomeScreenState extends State<HomeScreen>
     return Row(mainAxisSize: MainAxisSize.min, children: actions);
   }
 
-  /// Quick filter chips (All, Has Links, Recent) that toggle the smart filter.
+  /// Single, compact horizontal filter bar consolidating the quick filters
+  /// (All, Has Links, Recent, Has Note, Has QR, This Week, Untagged) plus the
+  /// Pin Search action. The removed color/dark-theme filter row is gone.
   Widget _buildQuickFilterChips(ScreenshotProvider provider) {
     final filter = provider.smartFilter;
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        // Row 1: Primary filter chips
-        SizedBox(
-          height: 44,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: FilterChip(
-                      label: const Text(AppConstants.filterAll),
-                      selected: !filter.hasActiveFilters &&
-                          !_hasActiveQuickFilters,
-                      onSelected: (_) {
-                        provider.clearFilters();
-                        _clearQuickFilters();
-                      },
-                      showCheckmark: false,
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: FilterChip(
-                      label: const Text(AppConstants.filterHasLinks),
-                      selected: filter.hasLinks,
-                      onSelected: (selected) => provider.setHasLinks(selected),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: FilterChip(
-                      label: const Text(AppConstants.filterRecent),
-                      selected: filter.recentOnly,
-                      onSelected: (selected) => provider.setRecentOnly(selected),
-                    ),
-                  ),
-                  // Pin Search button when query or filter is active
-                  if (_showPinSearchButton)
-                    Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: ActionChip(
-                        key: const Key('pin-search-button'),
-                        avatar: const Icon(Icons.push_pin, size: 16),
-                        label: const Text('Pin Search'),
-                        onPressed: _showSaveSearchDialog,
-                      ),
-                    ),
-                ],
+    final anyQuickActive = _hasActiveQuickFilters || filter.recentOnly;
+    return SizedBox(
+      height: 40,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: FilterChip(
+                  label: const Text(AppConstants.filterAll),
+                  selected: !filter.hasActiveFilters && !anyQuickActive,
+                  onSelected: (_) {
+                    provider.clearFilters();
+                    _clearQuickFilters();
+                  },
+                  showCheckmark: false,
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
               ),
-            ),
-          ),
-        ),
-        // Row 2: Quick filters (Has Link, Has Note, Has QR, This Week, Untagged)
-        SizedBox(
-          height: 40,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  _buildQuickFilterChip(
-                    label: 'Has Link',
-                    selected: _filterHasLink,
-                    onSelected: (v) => setState(() => _filterHasLink = v),
-                    onChanged: () => _applyQuickFilters(provider),
-                  ),
-                  _buildQuickFilterChip(
-                    label: 'Has Note',
-                    selected: _filterHasNote,
-                    onSelected: (v) => setState(() => _filterHasNote = v),
-                    onChanged: () => _applyQuickFilters(provider),
-                  ),
-                  _buildQuickFilterChip(
-                    label: 'Has QR',
-                    selected: _filterHasQr,
-                    onSelected: (v) => setState(() => _filterHasQr = v),
-                    onChanged: () => _applyQuickFilters(provider),
-                  ),
-                  _buildQuickFilterChip(
-                    label: 'This Week',
-                    selected: _filterThisWeek,
-                    onSelected: (v) => setState(() => _filterThisWeek = v),
-                    onChanged: () => _applyQuickFilters(provider),
-                  ),
-                  _buildQuickFilterChip(
-                    label: 'Untagged',
-                    selected: _filterUntagged,
-                    onSelected: (v) => setState(() => _filterUntagged = v),
-                    onChanged: () => _applyQuickFilters(provider),
-                  ),
-                ],
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: FilterChip(
+                  label: const Text(AppConstants.filterHasLinks),
+                  selected: _filterHasLink,
+                  onSelected: (selected) {
+                    setState(() => _filterHasLink = selected);
+                    unawaited(provider.setHasLinks(selected));
+                  },
+                  showCheckmark: false,
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
               ),
-            ),
-          ),
-        ),
-        // Row 3: Dominant Color swatches + Light/Dark toggle
-        SizedBox(
-          height: 40,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  Text('Color: ',
-                      style: Theme.of(context).textTheme.labelSmall),
-                  ...ColorBucket.all.map((bucket) => _buildColorSwatch(bucket)),
-                  const SizedBox(width: 16),
-                  Text('Theme: ',
-                      style: Theme.of(context).textTheme.labelSmall),
-                  _buildThemeToggleChip(
-                    label: 'Light',
-                    selected: _filterIsDarkTheme == false,
-                    onSelected: (v) => setState(() {
-                      _filterIsDarkTheme = v ? false : null;
-                      _applyQuickFilters(provider);
-                    }),
-                  ),
-                  _buildThemeToggleChip(
-                    label: 'Dark',
-                    selected: _filterIsDarkTheme == true,
-                    onSelected: (v) => setState(() {
-                      _filterIsDarkTheme = v ? true : null;
-                      _applyQuickFilters(provider);
-                    }),
-                  ),
-                ],
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: FilterChip(
+                  label: const Text(AppConstants.filterRecent),
+                  selected: filter.recentOnly,
+                  onSelected: (selected) => provider.setRecentOnly(selected),
+                  showCheckmark: false,
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
               ),
-            ),
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: FilterChip(
+                  label: const Text('Has Note'),
+                  selected: _filterHasNote,
+                  onSelected: (selected) {
+                    setState(() => _filterHasNote = selected);
+                    _applyQuickFilters(provider);
+                  },
+                  showCheckmark: false,
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: FilterChip(
+                  label: const Text('Has QR'),
+                  selected: _filterHasQr,
+                  onSelected: (selected) {
+                    setState(() => _filterHasQr = selected);
+                    _applyQuickFilters(provider);
+                  },
+                  showCheckmark: false,
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: FilterChip(
+                  label: const Text('This Week'),
+                  selected: _filterThisWeek,
+                  onSelected: (selected) {
+                    setState(() => _filterThisWeek = selected);
+                    _applyQuickFilters(provider);
+                  },
+                  showCheckmark: false,
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: FilterChip(
+                  label: const Text('Untagged'),
+                  selected: _filterUntagged,
+                  onSelected: (selected) {
+                    setState(() => _filterUntagged = selected);
+                    _applyQuickFilters(provider);
+                  },
+                  showCheckmark: false,
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
+              ),
+              // Pin Search button when query or filter is active
+              if (_showPinSearchButton)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ActionChip(
+                    key: const Key('pin-search-button'),
+                    avatar: const Icon(Icons.push_pin, size: 16),
+                    label: const Text('Pin Search'),
+                    onPressed: _showSaveSearchDialog,
+                  ),
+                ),
+            ],
           ),
         ),
-      ],
-    );
-  }
-
-  Widget _buildQuickFilterChip({
-    required String label,
-    required bool selected,
-    required ValueChanged<bool> onSelected,
-    required VoidCallback onChanged,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.only(right: 8),
-      child: FilterChip(
-        label: Text(label, style: const TextStyle(fontSize: 12)),
-        selected: selected,
-        onSelected: (v) {
-          onSelected(v);
-          onChanged();
-        },
-        showCheckmark: false,
-        visualDensity: VisualDensity.compact,
-        padding: const EdgeInsets.symmetric(horizontal: 8),
-      ),
-    );
-  }
-
-  Widget _buildColorSwatch(ColorBucket bucket) {
-    final isSelected = _filterDominantColor == bucket.name;
-    final color = Color(bucket.swatch);
-    final luminance = color.computeLuminance();
-    final textColor = luminance > 0.5 ? Colors.black : Colors.white;
-
-    return Padding(
-      padding: const EdgeInsets.only(right: 6),
-      child: InkWell(
-        onTap: () {
-          setState(() {
-            _filterDominantColor = isSelected ? null : bucket.name;
-            _applyQuickFilters(context.read<ScreenshotProvider>());
-          });
-        },
-        borderRadius: BorderRadius.circular(16),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          decoration: BoxDecoration(
-            color: color,
-            borderRadius: BorderRadius.circular(16),
-            border: isSelected
-                ? Border.all(color: Theme.of(context).colorScheme.primary, width: 2)
-                : Border.all(color: Colors.transparent),
-          ),
-          child: Text(
-            bucket.label,
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w500,
-              color: textColor,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildThemeToggleChip({
-    required String label,
-    required bool selected,
-    required ValueChanged<bool> onSelected,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.only(right: 8),
-      child: FilterChip(
-        label: Text(label, style: const TextStyle(fontSize: 12)),
-        selected: selected,
-        onSelected: onSelected,
-        showCheckmark: false,
-        visualDensity: VisualDensity.compact,
-        padding: const EdgeInsets.symmetric(horizontal: 8),
       ),
     );
   }
@@ -1258,8 +1221,6 @@ class _HomeScreenState extends State<HomeScreen>
       _filterHasQr = false;
       _filterThisWeek = false;
       _filterUntagged = false;
-      _filterDominantColor = null;
-      _filterIsDarkTheme = null;
     });
   }
 
@@ -1270,8 +1231,6 @@ class _HomeScreenState extends State<HomeScreen>
       hasQr: _filterHasQr,
       thisWeek: _filterThisWeek,
       untagged: _filterUntagged,
-      dominantColor: _filterDominantColor,
-      isDarkTheme: _filterIsDarkTheme,
     );
   }
 
@@ -1463,6 +1422,66 @@ class _HomeScreenState extends State<HomeScreen>
                     fontWeight: FontWeight.w500,
                   ),
             ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Compact banner shown when Android 14+ limited access is granted. Loads the
+  /// granted media and offers a path to full access.
+  Widget _buildLimitedBanner(ScreenshotProvider provider) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      color: Theme.of(context).colorScheme.tertiaryContainer,
+      child: Row(
+        children: [
+          Icon(
+            Icons.warning_amber_rounded,
+            color: Theme.of(context).colorScheme.onTertiaryContainer,
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'Limited photo access',
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: Theme.of(context).colorScheme.onTertiaryContainer,
+                        fontWeight: FontWeight.w600,
+                      ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Only granted media is indexed. Grant full access to index '
+                  'everything.',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onTertiaryContainer,
+                      ),
+                ),
+              ],
+            ),
+          ),
+          TextButton(
+            onPressed: () async {
+              await provider.openSettings();
+              if (!mounted) return;
+              final state = await provider.checkPermission();
+              if (!mounted) return;
+              setState(() {
+                _permissionState = state;
+                if (state == StoragePermissionStatus.limited) {
+                  _showLimitedBanner = true;
+                } else {
+                  _showLimitedBanner = false;
+                  _maybeStartIndexing();
+                }
+              });
+            },
+            child: const Text('Grant full access'),
           ),
         ],
       ),

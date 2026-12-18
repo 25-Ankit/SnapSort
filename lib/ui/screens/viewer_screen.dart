@@ -205,10 +205,9 @@ class _ViewerScreenState extends State<ViewerScreen>
     }
 
     try {
-      await Share.shareXFiles(
-        [XFile(path)],
-        text: _currentItem.extractedText,
-      );
+      // Share ONLY the image file (no OCR text caption) so WhatsApp and other
+      // apps receive a clean image.
+      await Share.shareXFiles([XFile(path)]);
     } catch (_) {
       _showMessage('Sharing is not available on this platform.');
     }

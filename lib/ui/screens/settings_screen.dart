@@ -385,52 +385,47 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _buildAccentSwatches(SettingsProvider settings) {
     final scheme = Theme.of(context).colorScheme;
-    return SizedBox(
-      height: 48,
-      child: ListView.separated(
-        key: const Key('theme-color-picker'),
-        scrollDirection: Axis.horizontal,
-        itemCount: AppTheme.accents.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 10),
-        itemBuilder: (context, index) {
-          final accent = AppTheme.accents[index];
-          final selected = settings.themeColorKey == accent.key;
-          final checkColor = accent.swatchColor.computeLuminance() > 0.55
-              ? Colors.black
-              : Colors.white;
-          return Tooltip(
-            message: accent.label,
-            child: Semantics(
-              button: true,
-              selected: selected,
-              label: accent.label,
-              child: InkResponse(
-                key: Key('theme-color-${accent.key}'),
-                onTap: () {
-                  unawaited(settings.setThemeColorKey(accent.key));
-                },
-                radius: 24,
-                child: Container(
-                  width: 40,
-                  height: 40,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: accent.swatchColor,
-                    border: Border.all(
-                      color:
-                          selected ? scheme.onSurface : scheme.outlineVariant,
-                      width: selected ? 3 : 1,
-                    ),
+    return Wrap(
+      key: const Key('theme-color-picker'),
+      spacing: 10,
+      runSpacing: 10,
+      children: AppTheme.accents.map((accent) {
+        final selected = settings.themeColorKey == accent.key;
+        final checkColor =
+            accent.swatchColor.computeLuminance() > 0.55
+                ? Colors.black
+                : Colors.white;
+        return Tooltip(
+          message: accent.label,
+          child: Semantics(
+            button: true,
+            selected: selected,
+            label: accent.label,
+            child: InkResponse(
+              key: Key('theme-color-${accent.key}'),
+              onTap: () {
+                unawaited(settings.setThemeColorKey(accent.key));
+              },
+              radius: 24,
+              child: Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: accent.swatchColor,
+                  border: Border.all(
+                    color: selected ? scheme.onSurface : scheme.outlineVariant,
+                    width: selected ? 3 : 1,
                   ),
-                  child: selected
-                      ? Icon(Icons.check, size: 20, color: checkColor)
-                      : null,
                 ),
+                child: selected
+                    ? Icon(Icons.check, size: 20, color: checkColor)
+                    : null,
               ),
             ),
-          );
-        },
-      ),
+          ),
+        );
+      }).toList(),
     );
   }
 

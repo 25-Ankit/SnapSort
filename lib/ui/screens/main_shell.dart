@@ -62,7 +62,10 @@ class _MainShellState extends State<MainShell> {
           return const SyncScreen();
         case 0:
         default:
-          return HomeScreen(tabSwipeLock: _pinchActive);
+          return HomeScreen(
+            tabSwipeLock: _pinchActive,
+            currentTabIndex: index,
+          );
       }
     });
   }

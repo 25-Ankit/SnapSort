@@ -189,21 +189,29 @@ void main() {
   });
 
   group('AppTheme', () {
-    test('ships eight unique accent presets', () {
+    test('ships sixteen curated accent presets', () {
       final keys = AppTheme.accents.map((accent) => accent.key).toSet();
-      expect(AppTheme.accents, hasLength(8));
-      expect(keys, hasLength(8));
+      expect(AppTheme.accents, hasLength(16));
+      expect(keys, hasLength(16));
       expect(
         AppTheme.accents.map((accent) => accent.label),
         containsAll(<String>[
           'Default Indigo',
           'Ocean Blue',
-          'Emerald',
+          'Cyan',
           'Teal',
+          'Emerald',
+          'Lime',
           'Amber',
+          'Orange',
+          'Coral',
+          'Crimson',
           'Rose',
-          'Violet',
+          'Magenta',
+          'Purple',
+          'Deep Violet',
           'Monochrome Slate',
+          'Bronze/Gold',
         ]),
       );
     });

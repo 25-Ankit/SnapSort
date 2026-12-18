@@ -138,6 +138,19 @@ class ProgressNotificationService {
     }
   }
 
+  /// Requests the Android `POST_NOTIFICATIONS` runtime permission (API 33+).
+  /// On pre-13 Android this is a no-op (permission is implicit). Safe to call
+  /// from any platform; non-Android returns immediately.
+  static Future<void> requestNotificationPermission() async {
+    if (!Platform.isAndroid) return;
+    final plugin = FlutterLocalNotificationsPlugin();
+    await plugin.initialize(const InitializationSettings());
+    final android =
+        plugin.resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin>();
+    await android?.requestNotificationsPermission();
+  }
+
   Future<void> _requestPermissionOnce() async {
     if (_permissionRequested) return;
     _permissionRequested = true;

@@ -52,7 +52,12 @@ class LocalSyncClient {
   LocalSyncClient({
     required this.session,
     HttpClient? httpClient,
-  }) : _http = httpClient ?? HttpClient();
+  }) : _http = httpClient ?? HttpClient() {
+    // Generous timeouts so large video transfers over LAN/hotspot do not stall
+    // mid-transfer on Android 10–16.
+    _http.idleTimeout = const Duration(minutes: 5);
+    _http.connectionTimeout = const Duration(minutes: 2);
+  }
 
   final SyncSession session;
   final HttpClient _http;
@@ -263,7 +268,9 @@ class LocalSyncClient {
     final tempFile = File('${tempDir.path}/$tempFileName');
 
     try {
-      // Stream download directly to disk with on-the-fly SHA-256.
+      // Stream download directly to disk with on-the-fly SHA-256 verification
+      // and resume support (downloadMediaToFile renames .part -> final only
+      // once downloadedBytes == expectedBytes and SHA-256 matches).
       await downloadMediaToFile(
         item,
         targetPath: tempFile.path,
@@ -271,18 +278,12 @@ class LocalSyncClient {
         cancellation: cancellation,
       );
 
-      // Verify SHA-256 from the downloaded file.
-      String? serverSha256;
-      // Fetch just the headers to get SHA-256 (no body).
-      final headResult = await fetchMediaRaw(item.id, rangeStart: 0, rangeEnd: 0);
-      serverSha256 = headResult.sha256;
-
-      if (serverSha256.isNotEmpty) {
-        final fileBytes = await tempFile.readAsBytes();
-        final localSha256 = sha256.convert(fileBytes).toString();
-        if (localSha256.toLowerCase() != serverSha256.toLowerCase()) {
-          throw const SyncClientException(400, 'SHA-256 mismatch: file corrupted during transfer');
-        }
+      // Determine SHA-256 for local storage by streaming the downloaded file.
+      String? finalSha256;
+      try {
+        finalSha256 = await _sha256OfFile(tempFile);
+      } catch (_) {
+        finalSha256 = null;
       }
 
       // Import from the temp file (avoids full-file RAM buffering).
@@ -295,9 +296,6 @@ class LocalSyncClient {
       if (imported == null) {
         throw const SyncClientException(500, 'Local import failed');
       }
-
-      // Determine SHA-256 for local storage.
-      final finalSha256 = serverSha256.toString();
 
       final localItem = item.toMediaItem(sha256: finalSha256).copyWith(
         createdAt: item.createdAt > 0
@@ -317,63 +315,118 @@ class LocalSyncClient {
 
   /// Downloads a remote media item directly to a file path with resumable
   /// range support and SHA-256 verification. For very large videos.
+  ///
+  /// Writes to a `[targetPath].part` file and only renames it to the final
+  /// path once `downloadedBytes == expectedBytes` and (when provided) the
+  /// SHA-256 matches. An in-flight `.part` file is resumed from its existing
+  /// byte offset, and each chunk is retried up to [maxRetries] times if it
+  /// drops, so large transfers do not fail on a single bad chunk.
   Future<File> downloadMediaToFile(
     RemoteMediaDto item, {
     required String targetPath,
     void Function(int received, int total)? onProgress,
     TransferCancellationToken? cancellation,
   }) async {
+    const int chunkSize = 1024 * 1024;
+    const int maxRetries = 3;
+
     final file = File(targetPath);
+    final partFile = File('$targetPath.part');
     await file.parent.create(recursive: true);
 
-    const chunkSize = 1024 * 1024;
-    var totalReceived = 0;
     final totalSize = item.fileSize;
+
+    // Resume: reuse any already-downloaded .part bytes.
+    var totalReceived = 0;
+    if (await partFile.exists()) {
+      totalReceived = await partFile.length();
+      if (totalSize > 0 && totalReceived >= totalSize) {
+        // Already fully downloaded; fall through to verification/rename.
+        totalReceived = totalSize;
+      }
+    }
+
     String? serverSha256;
-    final sink = file.openWrite(mode: FileMode.write);
+    var offset = totalReceived;
+    final sink = partFile.openWrite(
+      mode: totalReceived > 0 ? FileMode.append : FileMode.write,
+    );
 
     try {
-      var offset = 0;
       while (offset < totalSize) {
         if (cancellation?.isCancelled ?? false) {
           throw const TransferCancelledException();
         }
         final chunkEnd = (offset + chunkSize).clamp(0, totalSize - 1);
-        final result = await fetchMediaRaw(
-          item.id,
-          rangeStart: offset,
-          rangeEnd: chunkEnd,
-          onProgress: (received, total) => onProgress?.call(totalReceived + received, totalSize),
-          cancellation: cancellation,
-        );
-        if (result.statusCode == HttpStatus.ok && serverSha256 == null) {
-          serverSha256 = result.sha256;
+
+        bool gotChunk = false;
+        int retries = 0;
+        while (!gotChunk) {
+          try {
+            final result = await fetchMediaRaw(
+              item.id,
+              rangeStart: offset,
+              rangeEnd: chunkEnd,
+              onProgress: (received, _) =>
+                  onProgress?.call(totalReceived + received, totalSize),
+              cancellation: cancellation,
+            );
+            // Capture SHA-256 from the first response that provides it
+            // (200 or 206 both carry X-File-SHA256).
+            if (serverSha256 == null && result.sha256.isNotEmpty) {
+              serverSha256 = result.sha256;
+            }
+            // Add to the sink; the OS socket buffer applies backpressure.
+            sink.add(result.bytes);
+            totalReceived += result.bytes.length;
+            offset = chunkEnd + 1;
+            onProgress?.call(totalReceived, totalSize);
+            gotChunk = true;
+          } on TransferCancelledException {
+            rethrow;
+          } catch (e) {
+            retries++;
+            if (retries > maxRetries) rethrow;
+            // Back off before retrying the dropped chunk.
+            await Future.delayed(Duration(seconds: retries));
+          }
         }
-        sink.add(result.bytes);
-        totalReceived += result.bytes.length;
-        offset = chunkEnd + 1;
-        onProgress?.call(totalReceived, totalSize);
       }
     } finally {
       await sink.flush();
       await sink.close();
     }
 
-    // Verify SHA-256.
+    // Never treat an incomplete download as finished.
+    if (totalSize > 0 && totalReceived != totalSize) {
+      await partFile.delete();
+      throw SyncClientException(
+        400,
+        'Incomplete download: $totalReceived / $totalSize bytes',
+      );
+    }
+
+    // Verify SHA-256 before exposing the file as complete.
     if (serverSha256 != null && serverSha256.isNotEmpty) {
-      final chunks = <List<int>>[];
-      await for (final chunk in file.openRead()) {
-        chunks.add(chunk);
-      }
-      final allBytes = Uint8List.fromList(chunks.expand((c) => c).toList());
-      final localSha256 = sha256.convert(allBytes).toString();
+      final localSha256 = await _sha256OfFile(partFile);
       if (localSha256.toLowerCase() != serverSha256.toLowerCase()) {
-        await file.delete();
-        throw const SyncClientException(400, 'SHA-256 mismatch: file corrupted during transfer');
+        await partFile.delete();
+        throw const SyncClientException(
+          400,
+          'SHA-256 mismatch: file corrupted during transfer',
+        );
       }
     }
 
+    // Only rename to the final path after the file is fully verified.
+    await partFile.rename(targetPath);
     return file;
+  }
+
+  /// Streams the SHA-256 digest of [file] without buffering it fully in RAM.
+  static Future<String> _sha256OfFile(File file) async {
+    final digest = await sha256.bind(file.openRead()).first;
+    return digest.toString();
   }
 
   /// Downloads a remote screenshot, imports it into local storage, and indexes
