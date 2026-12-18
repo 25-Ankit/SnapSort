@@ -35,6 +35,7 @@ class HomeScreen extends StatefulWidget {
     this.voiceInputService,
     this.tabSwipeLock,
     this.currentTabIndex = 0,
+    this.registerDrawerOpener,
   });
 
   /// Injectable desktop image clipboard used by Ctrl+C and hover actions.
@@ -50,6 +51,10 @@ class HomeScreen extends StatefulWidget {
   /// Index of this page within the shell's tab PageView (0 = Screenshots).
   /// Drawer drag-to-open is only enabled on Tab 0.
   final int currentTabIndex;
+
+  /// Registers this screen's Smart Folders drawer opener with the shell, so
+  /// the shell's edge-drag listener can open it programmatically on Tab 0.
+  final void Function(VoidCallback)? registerDrawerOpener;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -142,6 +147,9 @@ class _HomeScreenState extends State<HomeScreen>
     _searchFocusNode.addListener(_onSearchFocusChanged);
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _initialize());
+    // Register this screen's drawer opener with the shell so the shell's
+    // edge-drag NotificationListener can open the Smart Folders drawer on Tab 0.
+    widget.registerDrawerOpener?.call(() => _scaffoldKey.currentState?.openDrawer());
     // First-launch permission flow (Android only): request permissions
     // automatically on startup so users never have to hunt through Settings.
     WidgetsBinding.instance.addPostFrameCallback((_) => _requestFirstLaunchPermissions());
@@ -569,7 +577,11 @@ class _HomeScreenState extends State<HomeScreen>
       // Drawer for compact screens (< 800px).
       drawer: isCompact ? const SmartSidebar() : null,
       drawerEnableOpenDragGesture: drawerDragEnabled,
-      drawerEdgeDragWidth: isCompact ? 64 : null,
+      // Always expose a 64px edge-drag zone so the Smart Folders drawer opens
+      // reliably even past Android's system Back-gesture edge, on both compact
+      // and wide screens (drawer only exists on compact, but the width is
+      // harmless when there is no drawer).
+      drawerEdgeDragWidth: 64.0,
       body: Consumer<ScreenshotProvider>(
         builder: (context, provider, _) {
           return CallbackShortcuts(
@@ -586,9 +598,25 @@ class _HomeScreenState extends State<HomeScreen>
                 // opens Smart Folders; otherwise horizontal swipes drive the
                 // tab PageView. Smart Folders also open via the top-left menu.
                 onHorizontalDragEnd: null,
-                child: Column(
-                  children: [
-                    if (provider.errorMessage != null)
+                child: NotificationListener<OverscrollNotification>(
+                  onNotification: (notification) {
+                    // Programmatic fallback for the left-edge "Swipe to open
+                    // Smart Folders" gesture on Tab 0. The native drawer edge
+                    // drag (drawerEnableOpenDragGesture / drawerEdgeDragWidth)
+                    // handles the drag itself; this listener guarantees the
+                    // drawer opens when the user drags right at the left
+                    // boundary (overscroll < -8 on the start side).
+                    if (widget.currentTabIndex == 0 &&
+                        _settings?.swipeDrawerEnabled == true &&
+                        notification.overscroll < -8.0) {
+                      _scaffoldKey.currentState?.openDrawer();
+                      return true;
+                    }
+                    return false;
+                  },
+                  child: Column(
+                    children: [
+                      if (provider.errorMessage != null)
                       _buildErrorBanner(provider),
                     // Expired screenshots cleanup banner
                     if (provider.expiredCount > 0) _buildExpiredBanner(provider),
@@ -600,6 +628,7 @@ class _HomeScreenState extends State<HomeScreen>
                       _buildSavedSearchesSection(),
                     Expanded(child: _buildBody(provider)),
                   ],
+                ),
                 ),
               ),
             ),
@@ -829,13 +858,16 @@ class _HomeScreenState extends State<HomeScreen>
               child: _wrapPinch(
                 CustomScrollView(
                   physics: const AlwaysScrollableScrollPhysics(),
+                  primary: true,
                   // Keep a few extra rows alive so filter changes and tests
                   // see the full first page even when tiles are tall.
                   cacheExtent: 1200,
                   slivers: [
-                    // Pinned search bar
+                    // Top title bar (SnapSort logo, sync, settings). Floats
+                    // away as soon as the user scrolls down.
                     SliverAppBar(
-                      pinned: true,
+                      primary: true,
+                      pinned: false,
                       floating: true,
                       snap: true,
                       automaticallyImplyLeading: false,
@@ -853,19 +885,12 @@ class _HomeScreenState extends State<HomeScreen>
                           onPressed: _openSettings,
                         ),
                       ],
-                      bottom: PreferredSize(
-                        preferredSize: const Size.fromHeight(160),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                              child: _buildSearchBar(provider),
-                            ),
-                            _buildQuickFilterChips(provider),
-                          ],
-                        ),
-                      ),
+                    ),
+
+                    // Pinned search bar + compact filter chips.
+                    SliverPersistentHeader(
+                      pinned: true,
+                      delegate: _SearchBarHeader(state: this, provider: provider),
                     ),
 
                     // Active filter chips directly under the search/filter bar.
@@ -916,13 +941,18 @@ class _HomeScreenState extends State<HomeScreen>
         child: _wrapPinch(
           CustomScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
+            primary: true,
             cacheExtent: 1200,
             slivers: [
-              // Pinned app bar with branding + search
+              // Top title bar (menu, SnapSort logo, sync, settings). Floats
+              // away as soon as the user scrolls down and respects the status
+              // bar at rest.
               SliverAppBar(
-                pinned: true,
+                primary: true,
+                pinned: false,
                 floating: true,
                 snap: true,
+                automaticallyImplyLeading: false,
                 title: const Text('SnapSort'),
                 leading: const SmartFoldersDrawerButton(),
                 actions: [
@@ -938,19 +968,14 @@ class _HomeScreenState extends State<HomeScreen>
                     onPressed: _openSettings,
                   ),
                 ],
-                bottom: PreferredSize(
-                  preferredSize: const Size.fromHeight(160),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                        child: _buildSearchBar(provider),
-                      ),
-                      _buildQuickFilterChips(provider),
-                    ],
-                  ),
-                ),
+              ),
+
+              // Pinned search bar + compact filter chips. Glues to the top
+              // under the status bar once the title bar scrolls away, with no
+              // empty gap above it.
+              SliverPersistentHeader(
+                pinned: true,
+                delegate: _SearchBarHeader(state: this, provider: provider),
               ),
 
               // Active filter chips directly under the search/filter bar.
@@ -1534,6 +1559,63 @@ class _HomeScreenState extends State<HomeScreen>
         ),
       ),
     );
+  }
+}
+
+/// Pinned header holding the search bar and compact filter chips.
+///
+/// Stays glued to the top once the floating title bar scrolls away. When it is
+/// collapsed/pinned at the very top ([overlapsContent]) it takes status-bar top
+/// padding so it sits right under the status bar with no empty gap above it.
+class _SearchBarHeader extends SliverPersistentHeaderDelegate {
+  const _SearchBarHeader({required this.state, required this.provider});
+
+  /// The home-screen state that owns the search bar / filter-chip widgets and
+  /// their mutable filter state.
+  final _HomeScreenState state;
+  final ScreenshotProvider provider;
+
+  /// Search bar (~56) + chips row (~40) + gap, with room for the status bar
+  /// once the header is pinned at the top. The header is a fixed height so its
+  /// painted extent always matches its layout extent (avoiding
+  /// "layoutExtent exceeds paintExtent" when the viewport is small).
+  static const double _kExtent = 152.0;
+
+  @override
+  double get minExtent => _kExtent;
+
+  @override
+  double get maxExtent => _kExtent;
+
+  @override
+  Widget build(BuildContext context, double shrinkOffset, bool overlapsContent) {
+    final topPadding = overlapsContent ? MediaQuery.of(context).padding.top : 0.0;
+    return SizedBox(
+      height: maxExtent,
+      child: Padding(
+        padding: EdgeInsets.only(top: topPadding),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+              child: state._buildSearchBar(provider),
+            ),
+            state._buildQuickFilterChips(provider),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  bool shouldRebuild(covariant _SearchBarHeader old) {
+    // A new delegate is created on every HomeScreen build; always rebuild so
+    // the chip selected states (read from [_HomeScreenState]) stay in sync
+    // with the current filter state. The search field keeps its focus via its
+    // stable key.
+    return true;
   }
 }
 

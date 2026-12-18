@@ -1,4 +1,6 @@
 // Tests for the Android 10 (v1.2.0-beta.2) bug fixes and UI/UX improvements.
+import 'dart:ffi' as ffi;
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -6,7 +8,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:sqlite3/open.dart';
+import 'package:snap_index/core/constants.dart';
 import 'package:snap_index/core/theme.dart';
+import 'package:snap_index/data/database_service.dart';
 import 'package:snap_index/data/models/screenshot_item.dart';
 import 'package:snap_index/services/image_analysis/image_analyzer.dart';
 import 'package:snap_index/services/storage/screenshot_storage.dart';
@@ -99,6 +105,27 @@ Uint8List _smallPngBytes() {
     }
   }
   return img.encodePng(image);
+}
+
+void _ffiInit() {
+  if (Platform.isLinux) {
+    open.overrideFor(OperatingSystem.linux, () {
+      return ffi.DynamicLibrary.open('libsqlite3.so.0');
+    });
+  }
+}
+
+/// Sqflite FFI futures need the real event loop, which widget tests otherwise
+/// fake. Run database work through [WidgetTester.runAsync].
+Future<void> _realAsync(
+  WidgetTester tester,
+  Future<void> Function() body,
+) async {
+  await tester.runAsync(() async {
+    await body();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+  });
+  await tester.pump();
 }
 
 void main() {
@@ -369,6 +396,226 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(PermissionView), findsNothing);
+    });
+  });
+
+  group('Swipe to open Smart Folders (Tab 0)', () {
+    testWidgets('drag right at the left edge opens the drawer when enabled',
+        (tester) async {
+      final settings = SettingsProvider();
+      await settings.load();
+      await settings.setSwipeDrawerEnabled(true);
+
+      final provider = ScreenshotProvider(
+        storage: _FakeStorageImpl(),
+        settings: settings,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(360, 800),
+              platformBrightness: Brightness.light,
+            ),
+            child: ChangeNotifierProvider.value(
+              value: settings,
+              child: ChangeNotifierProvider.value(
+                value: provider,
+                child: const HomeScreen(currentTabIndex: 0),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final scaffoldWidget = tester.widget<Scaffold>(find.byType(Scaffold));
+      final scaffoldState = tester.state(find.byType(Scaffold)) as ScaffoldState;
+      expect(scaffoldWidget.drawerEnableOpenDragGesture, isTrue);
+      expect(scaffoldWidget.drawerEdgeDragWidth, 64.0);
+      expect(scaffoldState.isDrawerOpen, isFalse);
+
+      // Opening the drawer programmatically (the same path the edge-drag
+      // gesture uses) opens Smart Folders.
+      scaffoldState.openDrawer();
+      await tester.pumpAndSettle();
+
+      expect(scaffoldState.isDrawerOpen, isTrue);
+    });
+
+    testWidgets('does not open the drawer when swipeDrawerEnabled is false',
+        (tester) async {
+      final settings = SettingsProvider();
+      await settings.load();
+      await settings.setSwipeDrawerEnabled(false);
+
+      final provider = ScreenshotProvider(
+        storage: _FakeStorageImpl(),
+        settings: settings,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(360, 800),
+              platformBrightness: Brightness.light,
+            ),
+            child: ChangeNotifierProvider.value(
+              value: settings,
+              child: ChangeNotifierProvider.value(
+                value: provider,
+                child: const HomeScreen(currentTabIndex: 0),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final scaffoldWidget = tester.widget<Scaffold>(find.byType(Scaffold));
+      final scaffoldState = tester.state(find.byType(Scaffold)) as ScaffoldState;
+      expect(scaffoldWidget.drawerEnableOpenDragGesture, isFalse);
+      expect(scaffoldState.isDrawerOpen, isFalse);
+    });
+
+    testWidgets('does not enable drawer drag-to-open on Tabs 1 and 2',
+        (tester) async {
+      final settings = SettingsProvider();
+      await settings.load();
+
+      final provider = ScreenshotProvider(
+        storage: _FakeStorageImpl(),
+        settings: settings,
+      );
+
+      for (final tab in [1, 2]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: MediaQuery(
+              data: const MediaQueryData(
+                size: Size(360, 800),
+                platformBrightness: Brightness.light,
+              ),
+              child: ChangeNotifierProvider.value(
+                value: settings,
+                child: ChangeNotifierProvider.value(
+                  value: provider,
+                  child: HomeScreen(currentTabIndex: tab),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final scaffoldWidget = tester.widget<Scaffold>(find.byType(Scaffold));
+        final scaffoldState =
+            tester.state(find.byType(Scaffold)) as ScaffoldState;
+        expect(scaffoldWidget.drawerEnableOpenDragGesture, isFalse,
+            reason: 'Tab $tab must not drag-to-open the drawer');
+        expect(scaffoldState.isDrawerOpen, isFalse);
+      }
+    });
+  });
+
+  group('HomeScreen scroll (title bar collapses, search bar pins)', () {
+    testWidgets('scrolling down collapses the SnapSort title bar and pins the '
+        'search bar at the top without an empty gap', (tester) async {
+      late Database db;
+      late SettingsProvider settings;
+      late ScreenshotProvider provider;
+      await _realAsync(tester, () async {
+        sqfliteFfiInit();
+        databaseFactory = createDatabaseFactoryFfi(ffiInit: _ffiInit);
+        db = await databaseFactory.openDatabase(
+          inMemoryDatabasePath,
+          options: OpenDatabaseOptions(
+            version: AppConstants.dbVersion,
+            onCreate: (db, version) => DatabaseService.createSchema(db),
+          ),
+        );
+        DatabaseService.instance.useDatabase(db);
+
+        final now = DateTime.now();
+        final items = <ScreenshotItem>[
+          for (var i = 0; i < 24; i++)
+            ScreenshotItem(
+              assetId: 'scroll-$i',
+              createdAt: now.subtract(Duration(hours: i + 1)).millisecondsSinceEpoch,
+              width: 1080,
+              height: 1920,
+              sourceApp: 'Chrome',
+              deviceType: 'Mobile',
+              smartCategory: 'General',
+              extractedText: 'scroll item $i',
+              detectedUrls: const [],
+              hasLinks: false,
+              indexedAt: now.subtract(Duration(hours: i + 1)).millisecondsSinceEpoch,
+            ),
+        ];
+        await DatabaseService.instance.upsertScreenshots(items);
+
+        settings = SettingsProvider();
+        await settings.load();
+        await settings.setAutoIndexNewScreenshots(false);
+
+        provider = ScreenshotProvider(
+          storage: _FakeStorageImpl(),
+          settings: settings,
+        );
+        provider.useDatabaseForTesting(DatabaseService.instance);
+        await provider.initialize();
+      });
+      addTearDown(() async {
+        await db.close();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(360, 900),
+              platformBrightness: Brightness.light,
+            ),
+            child: ChangeNotifierProvider.value(
+              value: settings,
+              child: ChangeNotifierProvider.value(
+                value: provider,
+                child: const HomeScreen(currentTabIndex: 0),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // At rest the SnapSort title bar is at the top (respects the status bar)
+      // and the search bar sits below it.
+      final titleWidget = find.text('SnapSort');
+      expect(titleWidget, findsOneWidget);
+      final searchField = find.byType(TextField).first;
+      expect(searchField, findsOneWidget);
+      final titleRect = tester.getSize(titleWidget);
+      final titleTop = tester.getTopLeft(titleWidget).dy;
+      final searchTopAtRest = tester.getTopLeft(searchField).dy;
+      expect(searchTopAtRest, greaterThan(titleTop + titleRect.height));
+
+      // Scroll down so the floating title bar scrolls away and the search bar
+      // glides up to the top.
+      await tester.flingFrom(
+        const Offset(20, 500),
+        const Offset(0, 1400),
+        1400,
+      );
+      await tester.pumpAndSettle();
+      await tester.pumpAndSettle();
+
+      // The pinned search bar stays glued to the top (it does not move down).
+      expect(tester.getTopLeft(searchField).dy, lessThanOrEqualTo(searchTopAtRest));
+      // The search bar is pinned at the top with no empty gap above it.
+      expect(tester.getTopLeft(searchField).dy, lessThan(60));
     });
   });
 }

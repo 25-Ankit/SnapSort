@@ -7,6 +7,8 @@
 // screen immediately.
 
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import 'package:snap_index/state/settings_provider.dart';
 import 'package:snap_index/ui/screens/home_screen.dart';
 import 'package:snap_index/ui/screens/media_screen.dart';
 import 'package:snap_index/ui/screens/sync_screen.dart';
@@ -32,6 +34,18 @@ class _MainShellState extends State<MainShell> {
   /// active we disable outer PageView paging so the pinch feels anchored.
   final ValueNotifier<bool> _pinchActive = ValueNotifier<bool>(false);
   bool _pinchLocksPaging = false;
+
+  /// Set by [HomeScreen] (Tab 0) so the shell's edge-drag listener can
+  /// programmatically open that screen's Smart Folders drawer. Null until the
+  /// home page registers, and null on non-home tabs.
+  VoidCallback? _openSmartFoldersDrawer;
+
+  /// Registers a drawer-opener callback from a page. Only the home page (Tab 0)
+  /// is expected to call this.
+  void registerDrawerOpener(VoidCallback opener) {
+    if (_openSmartFoldersDrawer == opener) return;
+    setState(() => _openSmartFoldersDrawer = opener);
+  }
 
   @override
   void initState() {
@@ -65,6 +79,7 @@ class _MainShellState extends State<MainShell> {
           return HomeScreen(
             tabSwipeLock: _pinchActive,
             currentTabIndex: index,
+            registerDrawerOpener: registerDrawerOpener,
           );
       }
     });
@@ -87,25 +102,50 @@ class _MainShellState extends State<MainShell> {
 
   @override
   Widget build(BuildContext context) {
+    // Read the "Swipe to open Smart Folders" setting when available; tests
+    // that pump MainShell directly may not provide a SettingsProvider, in which
+    // case we default to enabled (drawer drag is gated on Tab 0 anyway).
+    bool swipeDrawerEnabled = true;
+    try {
+      swipeDrawerEnabled = context.read<SettingsProvider>().swipeDrawerEnabled;
+    } on Exception {
+      // SettingsProvider is not in scope; keep the default.
+    }
     return Scaffold(
-      body: PageView.builder(
-        key: const Key('main-tab-pageview'),
-        controller: _pageController,
-        physics: _pinchLocksPaging
-            ? const NeverScrollableScrollPhysics()
-            : const PageScrollPhysics(),
-        onPageChanged: _onPageChanged,
-        itemCount: 3,
-        itemBuilder: (context, index) {
-          final active = index == _index;
-          return TickerMode(
-            enabled: active,
-            child: ExcludeFocus(
-              excluding: !active,
-              child: _pageFor(index),
-            ),
-          );
+      body: NotificationListener<OverscrollNotification>(
+        onNotification: (notification) {
+          // Programmatic fallback for the left-edge "Swipe to open Smart
+          // Folders" gesture on Tab 0. The native drawer edge drag
+          // (drawerEnableOpenDragGesture / drawerEdgeDragWidth) handles the
+          // drag itself; this listener guarantees the drawer opens even when
+          // Android's system back-gesture edge swallows the raw pointer drag.
+          if (_index == 0 &&
+              swipeDrawerEnabled &&
+              notification.overscroll < -8.0) {
+            _openSmartFoldersDrawer?.call();
+            return true;
+          }
+          return false;
         },
+        child: PageView.builder(
+          key: const Key('main-tab-pageview'),
+          controller: _pageController,
+          physics: _pinchLocksPaging
+              ? const NeverScrollableScrollPhysics()
+              : const PageScrollPhysics(),
+          onPageChanged: _onPageChanged,
+          itemCount: 3,
+          itemBuilder: (context, index) {
+            final active = index == _index;
+            return TickerMode(
+              enabled: active,
+              child: ExcludeFocus(
+                excluding: !active,
+                child: _pageFor(index),
+              ),
+            );
+          },
+        ),
       ),
       bottomNavigationBar: NavigationBar(
         key: const Key('main-bottom-navigation'),
